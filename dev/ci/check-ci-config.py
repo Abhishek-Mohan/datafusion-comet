@@ -1098,6 +1098,14 @@ def check_artifact_names():
                         f"(e.g. ${{{{ inputs.spark-full }}}}) so the parallel producers stay distinct"
                     )
         for name in downloads:
+            if name == 'pilot-native-${{ github.sha }}' and path.name in {
+                'pr_build_linux.yml', 'spark_sql_test_reusable.yml', 'iceberg_spark_test_reusable.yml',
+            }:
+                # The fork caller publishes the pair before invoking ci.yml.
+                guard = "if: inputs.pilot-image != ''\n        uses: ./.github/actions/download-artifact-retry\n"
+                if name not in artifact_names(FORK_WORKFLOW)[0] or guard + f"        with:\n          name: {name}" not in path.read_text():
+                    failures.append(f'{path}: missing pilot native producer or image guard')
+                continue
             if name not in uploads:
                 failures.append(
                     f"{path}: artifact '{name}' is downloaded but never uploaded in the same "
@@ -2039,6 +2047,9 @@ def evaluate_condition(text, context):
     cannot be checked than to pass it."""
     expression = " ".join(text.split())
     expression = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", expression)
+    # The fork entry point also runs after a skipped or failed optional seed.
+    # These routing cases model an active run, not a superseded push.
+    expression = expression.replace('!cancelled()', 'True')
     expression = CONTEXT_PROPERTY.sub(lambda m: f"_v('{m.group(0)}')", expression)
     expression = expression.replace("&&", " and ").replace("||", " or ")
     tree = ast.parse(expression, mode="eval")

@@ -56,6 +56,9 @@ name: PR Build (Linux)
 on:
   workflow_call:
     inputs:
+      pilot-image:
+        type: string
+        default: ''
       cache-refresh-only:
         description: >-
           Populate main's actions/cache entries without running any lint or
@@ -120,43 +123,46 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # apps: the default installs sbtn, which resolves sbt from Maven Central
-      # and fails this job on a 429, and nothing here runs sbt.
+      - name: Restore standalone Scalafix
+        if: inputs.pilot-image == ''
+        id: bundle
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/scalafix
+          key: scalafix-linux-x64-jdk21-cs2.1.27-${{ hashFiles('dev/ci/pilot/scalafix.sh') }}
+
       - name: Setup coursier
+        if: inputs.pilot-image == '' && steps.bundle.outputs.cache-hit != 'true'
         uses: coursier/setup-action@v3
         with:
-          jvm: temurin:21
+          version: '2.1.27'
           apps: ""
           mirrors: |
             https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
 
-      # Split the network from the lint. `cs launch` resolves and downloads the
-      # scalafix artifacts from Maven Central, which resets connections now and
-      # then, so the warm-up retries a no-op `--version` run. The real check then
-      # runs `--mode offline` against the populated cache: no network, and a
-      # nonzero exit can only mean a lint violation, never a download failure.
       - name: Fetch scalafix
+        if: inputs.pilot-image == '' && steps.bundle.outputs.cache-hit != 'true'
+        run: bash dev/ci/pilot/scalafix.sh fetch "$RUNNER_TEMP/scalafix"
+
+      - name: Pull verified lint image
+        if: inputs.pilot-image != ''
+        env:
+          TOKEN: ${{ github.token }}
+          IMAGE: ${{ inputs.pilot-image }}
         run: |
-          for attempt in 1 2 3; do
-            if cs launch scalafix:0.14.6 -- --version; then
-              break
-            fi
-            if [ "$attempt" = 3 ]; then
-              echo "::error::scalafix download failed after 3 attempts."
-              exit 1
-            fi
-            echo "::warning::scalafix download failed (attempt $attempt of 3); retrying in $((attempt * 15))s."
-            sleep $((attempt * 15))
-          done
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$IMAGE"
 
       - name: Run syntactic scalafix check (no compile)
+        env:
+          IMAGE: ${{ inputs.pilot-image }}
         run: |
-          cs launch --mode offline scalafix:0.14.6 -- \
-            --check \
-            --syntactic \
-            --config .scalafix-syntactic.conf \
-            --exclude '**/target/**' \
-            spark
+          if [[ -n "$IMAGE" ]]; then
+            docker run --rm --network=none -v "$PWD:/work:ro" -w /work -e JAVA_HOME=/opt/jdk21 \
+              "$IMAGE" bash dev/ci/pilot/scalafix.sh check /opt/scalafix
+          else
+            bash dev/ci/pilot/scalafix.sh check "$RUNNER_TEMP/scalafix"
+          fi
 
   lint-java:
     needs: lint
@@ -165,7 +171,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
       env:
         JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
     strategy:
@@ -200,6 +206,7 @@ jobs:
           jdk-version: ${{ matrix.profile.java_version }}
 
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -267,7 +274,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -278,6 +285,7 @@ jobs:
           jdk-version: 17
 
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -289,7 +297,7 @@ jobs:
             ${{ runner.os }}-java-maven-
 
       - name: Compile with strict warnings
-        run: ./mvnw -B test-compile -Pspark-3.5,delta -Pstrict-warnings -DskipTests
+        run: dev/ci/mvn-retry.sh ./mvnw -B test-compile -Pspark-3.5,delta -Pstrict-warnings -DskipTests
 
       # Saved only on main: an entry written from a pull request or a
       # `gh-readonly-queue/*` branch cannot be restored by any later run, and
@@ -311,7 +319,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
       env:
         JAVA_TOOL_OPTIONS: --add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED
     strategy:
@@ -328,6 +336,7 @@ jobs:
           jdk-version: 17
 
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -381,12 +390,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Setup Rust toolchain
+        if: inputs.pilot-image == ''
         uses: ./.github/actions/setup-builder
         with:
           rust-version: ${{ env.RUST_VERSION }}
           jdk-version: 17  # JDK only needed for JVM module proto generation
 
       - name: Restore Cargo cache
+        if: inputs.pilot-image == ''
         id: cargo-cache
         uses: actions/cache/restore@v6
         with:
@@ -397,6 +408,7 @@ jobs:
           key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
 
       - name: Build native library (CI profile)
+        if: inputs.pilot-image == ''
         run: |
           cd native
           # CI profile: same overflow behavior as release, but faster compilation
@@ -404,6 +416,13 @@ jobs:
           cargo build --profile ci
         env:
           RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
+
+      - name: Reuse the run's native libraries
+        if: inputs.pilot-image != ''
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: pilot-native-${{ github.sha }}
+          path: native/target/ci/
 
       - name: Upload native library
         uses: ./.github/actions/upload-artifact-retry
@@ -414,7 +433,7 @@ jobs:
           path: |
             native/target/ci/libcomet.so
             native/target/ci/libcomet_test_udfs.so
-          retention-days: 1
+          retention-days: 3
 
       - name: Save Cargo cache
         uses: actions/cache/save@v6
@@ -444,7 +463,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -681,7 +700,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
       env:
         JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
 
@@ -703,6 +722,7 @@ jobs:
 
       # Restore cargo registry cache (for any cargo commands that might run)
       - name: Restore Cargo registry
+        if: inputs.pilot-image == ''
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -733,7 +753,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     env:
       TPC_SCALE_FACTOR: 1
       TPC_NUM_PARTITIONS: 1
@@ -754,13 +774,14 @@ jobs:
           path: native/target/release/
 
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml', '.github/actions/maven-central-mirror/action.yaml', 'dev/ci/resolve-test-providers.sh') }}
           restore-keys: |
             ${{ runner.os }}-java-maven-
 
@@ -816,7 +837,7 @@ jobs:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}
 
   # TPC-DS correctness tests - verifies benchmark queries produce correct results.
   # The three join strategies run sequentially in one job so the project is built
@@ -830,7 +851,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     env:
       TPC_SCALE_FACTOR: 1
       TPC_NUM_PARTITIONS: 1
@@ -851,13 +872,14 @@ jobs:
           path: native/target/release/
 
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml', '.github/actions/maven-central-mirror/action.yaml', 'dev/ci/resolve-test-providers.sh') }}
           restore-keys: |
             ${{ runner.os }}-java-maven-
 
@@ -948,4 +970,4 @@ jobs:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ steps.maven-cache.outputs.cache-primary-key }}

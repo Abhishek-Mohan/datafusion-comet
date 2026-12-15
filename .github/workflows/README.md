@@ -68,7 +68,8 @@ The two TPC jobs build with `-DskipTests`, which never loads the JUnit 4
 providers Surefire and Failsafe use at test time, so before saving
 `Linux-java-maven-*` they also resolve those with
 `dev/ci/resolve-test-providers.sh` (issue #7933). Saved entries are immutable,
-so the providers reach the cache with the next `pom.xml` change.
+so the key covers the resolver script and the mirror configuration as well as
+the Maven project files.
 
 `pr_build_macos` has the same split, through `build_macos` and
 `build_macos_full`, for the one entry it owns: main's macOS cargo cache. On
@@ -664,10 +665,31 @@ Maven has no fallback from a mirror, and neither has a redirected
 fail the same way they do on a 429 today. The mirror can trail Central by a few
 hours, which only matters for a dependency released that day.
 
-The `Lint Scala (syntactic)` job runs coursier, not Maven, so it does not use
-this action. It passes the same mirror to `coursier/setup-action` through its
-`mirrors` input, which covers the later `cs launch scalafix` too, and installs
-no apps, since the default `sbtn` resolves sbt itself.
+The `Lint Scala (syntactic)` job uses Coursier to fetch the exact Scalafix CLI
+artifact. The app alias lists Scala versions directly on Central even with a
+mirror on Coursier 2.1.27. Only the fetch retries, with a two-minute limit per
+attempt. The check verifies the JAR checksums and runs the ordered classpath
+with JDK 21, without invoking a resolver.
+
+### Fork dependency image experiment
+
+Only the named pilot branch in `ci_fork.yml` publishes to its fork's GHCR
+namespace. A cache entry stores the image digest, keyed on dependency and
+toolchain inputs. A cold producer builds the Linux toolchain, resolves the
+default Maven profile and test providers, and copies external Maven artifacts,
+Cargo package archives and the standalone linter into the image. The offline
+smoke test must accept clean Scala and reject an intentional violation. A warm
+producer pulls by digest. Both paths build the current checkout's two native
+libraries and share them only within this run. The image contains neither
+Comet build outputs nor the checkout. The pilot uses Temurin instead of Zulu.
+
+The three workflows keep their artifact names and retain their required
+intermediates for three days. Spark SQL passes the resolver cache to its test
+shards with the compiled sources. Iceberg shard one saves Gradle dependencies
+for subsequent runs. A failed seed stays red and the regular build can still
+run for comparison. To evaluate the experiment, check the producer's digest,
+image size, Cargo timing, mirror transfers, and the actual shard and test
+counts. Time the producer as well as the matrix.
 
 ## Job timeouts
 

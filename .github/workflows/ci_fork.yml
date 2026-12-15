@@ -96,10 +96,126 @@ jobs:
               }
             }
 
+  # Only this experiment can publish. Neither upstream PRs nor other fork
+  # branches are writers. A registry outage should still exercise normal CI.
+  seed:
+    name: Build and verify fork dependency image
+    needs: supersede
+    if: github.repository == 'Abhishek-Mohan/datafusion-comet' && github.ref == 'refs/heads/investigate/comet-fork-ci-reliability'
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    env:
+      REPOSITORY: ghcr.io/abhishek-mohan/comet-ci-pilot
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Select immutable dependency inputs
+        id: fingerprint
+        run: |
+          echo "key=linux-x64-${{ hashFiles('dev/ci/pilot/**', 'dev/ci/resolve-test-providers.sh', '.github/actions/maven-central-mirror/**', 'mvnw', '.mvn/**', '**/pom.xml', 'native/**/Cargo.toml', 'native/Cargo.lock') }}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6
+        id: digest
+        with:
+          key: pilot-digest-${{ steps.fingerprint.outputs.key }}
+          path: ${{ runner.temp }}/pilot.digest
+      - name: Authenticate to the fork registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Restore dependency image or build toolchain
+        id: base
+        run: |
+          if [[ -s "$RUNNER_TEMP/pilot.digest" ]]; then
+            digest=$(cat "$RUNNER_TEMP/pilot.digest")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            if docker pull "$REPOSITORY@$digest"; then
+              echo "image=$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          docker build -t comet-tools -f dev/ci/pilot/tools.Dockerfile dev/ci/pilot
+          df -h /
+      - name: Use Maven Central mirror
+        uses: ./.github/actions/maven-central-mirror
+      - name: Set up Coursier on a cold start
+        if: steps.base.outputs.image == ''
+        uses: coursier/setup-action@v3
+        with:
+          apps: ''
+          version: '2.1.27'
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
+      - name: Resolve pinned linter
+        if: steps.base.outputs.image == ''
+        run: bash dev/ci/pilot/scalafix.sh fetch "$RUNNER_TEMP/seed/scalafix"
+      - name: Restore main's incremental Cargo build
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Build this checkout's native libraries once and warm external dependencies
+        env:
+          BASE: ${{ steps.base.outputs.image || 'comet-tools' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/seed"
+          docker image inspect "$BASE" --format 'Build base: {{.Id}}'
+          docker run --rm -v "$PWD:/work" -w /work -v "$RUNNER_TEMP/seed:/seed" \
+            -v "$RUNNER_TEMP/maven-central-mirror-settings.xml:/mirror.xml:ro" \
+            -e MVNW_REPOURL -e MAVEN_ARGS='-gs /mirror.xml' "$BASE" bash dev/ci/pilot/seed.sh
+      - name: Upload native pair for this exact run
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: pilot-native-${{ github.sha }}
+          path: |
+            native/target/ci/libcomet.so
+            native/target/ci/libcomet_test_udfs.so
+          retention-days: 3
+      - name: Build dependency-only image
+        if: steps.base.outputs.image == ''
+        run: |
+          df -h /
+          docker build -t comet-seed -f dev/ci/pilot/deps.Dockerfile "$RUNNER_TEMP/seed"
+      - name: Verify offline consumers and real lint failure
+        env:
+          IMAGE: ${{ steps.base.outputs.image || 'comet-seed' }}
+        run: |
+          docker run --rm --network=none -v "$PWD:/work:ro" -w /work "$IMAGE" bash dev/ci/pilot/verify.sh
+      - name: Publish and verify digest
+        id: publish
+        env:
+          IMAGE: ${{ steps.base.outputs.image }}
+          KEY: ${{ steps.fingerprint.outputs.key }}
+        run: |
+          if [[ -z "$IMAGE" ]]; then
+            docker tag comet-seed "$REPOSITORY:$KEY"
+            docker push "$REPOSITORY:$KEY"
+            IMAGE=$(docker inspect --format '{{index .RepoDigests 0}}' "$REPOSITORY:$KEY")
+            [[ $IMAGE == "$REPOSITORY@sha256:"* ]]
+            docker pull "$IMAGE"
+            echo "${IMAGE#*@}" > "$RUNNER_TEMP/pilot.digest"
+          fi
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Verified builder: $IMAGE" >> "$GITHUB_STEP_SUMMARY"
+          docker image inspect "$IMAGE" --format 'Uncompressed size: {{.Size}} bytes' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@v6
+        if: steps.digest.outputs.cache-hit != 'true'
+        with:
+          key: pilot-digest-${{ steps.fingerprint.outputs.key }}
+          path: ${{ runner.temp }}/pilot.digest
+
   ci:
     name: Fork run
-    needs: supersede
-    if: github.repository != 'apache/datafusion-comet'
+    needs: [supersede, seed]
+    if: ${{ !cancelled() && github.repository != 'apache/datafusion-comet' }}
     # The union of what ci.yml's jobs request, for the same reason as in
     # ci_label.yml: GitHub checks a called workflow's permissions against
     # this ceiling for every job when the run starts, including the ones this
@@ -108,4 +224,7 @@ jobs:
       actions: read
       contents: write
       issues: write
+      packages: read
     uses: ./.github/workflows/ci.yml
+    with:
+      pilot-image: ${{ needs.seed.outputs.image }}

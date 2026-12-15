@@ -38,6 +38,24 @@ runs:
         cd apache-iceberg
         git apply ../dev/diffs/iceberg/${{inputs.iceberg-version}}.diff
 
+    # One writer per matrix, with a compact dependency-only cache. Never
+    # restore Gradle task outputs, init scripts or daemon state from a run.
+    - name: Restore Iceberg dependencies
+      if: env.COMET_PILOT == '1'
+      id: gradle
+      uses: actions/cache/restore@v6
+      with:
+        key: iceberg-gradle-linux-${{ inputs.iceberg-version }}-${{ hashFiles('dev/diffs/iceberg/*.diff', '.github/actions/maven-central-mirror/action.yaml', 'pom.xml') }}
+        path: |
+          /root/.gradle/caches/modules-2
+          /root/.gradle/wrapper/dists
+          apache-iceberg/gradle/wrapper/gradle-wrapper.jar
+
+    - name: Record the cache key for the writer
+      if: env.COMET_PILOT == '1' && steps.gradle.outputs.cache-hit != 'true'
+      shell: bash
+      run: echo "ICEBERG_CACHE_KEY=${{ steps.gradle.outputs.cache-primary-key }}" >> "$GITHUB_ENV"
+
     # The Gradle wrapper downloads its distribution from services.gradle.org
     # the first time it runs, with no retry of its own, so a connection reset
     # or TLS failure there used to fail the test step before any test ran.

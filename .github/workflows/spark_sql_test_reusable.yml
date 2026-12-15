@@ -24,6 +24,9 @@ name: Spark SQL Tests (reusable)
 on:
   workflow_call:
     inputs:
+      pilot-image:
+        type: string
+        default: ''
       spark-short:
         description: 'Spark minor version, e.g. 3.5'
         required: true
@@ -82,7 +85,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     outputs:
       module-matrix: ${{ steps.modules.outputs.matrix }}
     steps:
@@ -99,6 +102,7 @@ jobs:
           jdk-version: ${{ inputs.java }}
 
       - name: Restore Cargo cache
+        if: inputs.pilot-image == ''
         id: cargo-cache
         uses: actions/cache/restore@v6
         with:
@@ -109,6 +113,7 @@ jobs:
           key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
 
       - name: Build native library (CI profile)
+        if: inputs.pilot-image == ''
         run: |
           cd native
           cargo build --profile ci
@@ -125,12 +130,19 @@ jobs:
             native/target
           key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
 
+      - name: Reuse the run's native libraries
+        if: inputs.pilot-image != ''
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: pilot-native-${{ github.sha }}
+          path: native/target/ci/
+
       - name: Upload native library
         uses: ./.github/actions/upload-artifact-retry
         with:
           name: native-lib-spark-${{ inputs.spark-full }}-jdk${{ inputs.java }}
           path: native/target/ci/libcomet.so
-          retention-days: 1
+          retention-days: 3
 
       - name: Stage native library at release path
         run: |
@@ -198,6 +210,13 @@ jobs:
 
       - name: Pack apache-spark/ (sources + compiled output)
         run: |
+          # Carry the resolved sbt launcher and Coursier inputs to all shards.
+          # Never ship Maven local, the checkout's credentials or sbt servers.
+          if [ "${COMET_PILOT:-}" = 1 ]; then
+            tar -cf spark-resolver.tar -C /root .sbt/boot .cache/coursier/v1
+            du -h spark-resolver.tar
+            mv spark-resolver.tar apache-spark/
+          fi
           # Preserve mtimes so Zinc's incremental analysis still recognises
           # the compiled output as up-to-date in the test jobs. Exclude .git
           # because we don't need history downstream and it adds size.
@@ -210,7 +229,7 @@ jobs:
         with:
           name: jvm-compiled-spark-${{ inputs.spark-full }}-jdk${{ inputs.java }}
           path: apache-spark.tar.gz
-          retention-days: 1
+          retention-days: 3
           # Already gzipped: re-deflating ~1 GB at level 6 costs minutes for no
           # size win, and a shorter upload is a smaller window for the flake.
           compression-level: 0
@@ -228,7 +247,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     steps:
       - uses: actions/checkout@v7
       - name: Setup Rust & Java toolchain
@@ -250,6 +269,10 @@ jobs:
           # Restore mtimes so Zinc skips compilation on the test JVM.
           tar -xzpf apache-spark.tar.gz
           rm -f apache-spark.tar.gz
+          if [ "${COMET_PILOT:-}" = 1 ]; then
+            tar -xf apache-spark/spark-resolver.tar -C /root
+            rm apache-spark/spark-resolver.tar
+          fi
       - name: Setup Spark
         uses: ./.github/actions/setup-spark-builder
         with:

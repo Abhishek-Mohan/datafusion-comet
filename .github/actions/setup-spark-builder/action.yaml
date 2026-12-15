@@ -52,6 +52,7 @@ runs:
         git apply ../dev/diffs/${{inputs.spark-version}}.diff
 
     - name: Restore Maven dependencies
+      if: env.COMET_PILOT != '1'
       id: maven-cache
       uses: actions/cache/restore@v4
       with:
@@ -78,7 +79,7 @@ runs:
       shell: bash
       run: |
         # Native library should already be in native/target/release/
-        ./mvnw install -Prelease -DskipTests -Pspark-${{inputs.spark-short-version}}
+        dev/ci/mvn-retry.sh ./mvnw -B install -Prelease -DskipTests -Pspark-${{inputs.spark-short-version}}
 
     - name: Purge partial Maven cache entries
       shell: bash

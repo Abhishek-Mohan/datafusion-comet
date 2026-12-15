@@ -58,15 +58,15 @@ runs:
     # directory". A precomputed string keeps the save phase from re-walking them.
     - name: Compute Maven cache key
       id: maven-cache-key
-      if: ${{ runner.os != 'macOS' }}
+      if: ${{ runner.os != 'macOS' && env.COMET_PILOT != '1' }}
       shell: bash
-      run: echo "hash=${{ hashFiles('**/pom.xml') }}" >> "$GITHUB_OUTPUT"
+      run: echo "hash=${{ hashFiles('**/pom.xml', '.github/actions/maven-central-mirror/action.yaml', 'dev/ci/resolve-test-providers.sh') }}" >> "$GITHUB_OUTPUT"
 
     - name: Restore Maven dependencies
       # TODO: remove next line after working again
       #  temporarily work around https://github.com/actions/runner-images/issues/13341
       #  by disabling caching for macOS
-      if: ${{ runner.os != 'macOS' }}
+      if: ${{ runner.os != 'macOS' && env.COMET_PILOT != '1' }}
       id: maven-cache
       uses: actions/cache/restore@v5
       with:
