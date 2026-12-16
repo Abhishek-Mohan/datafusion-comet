@@ -17,6 +17,8 @@
  * under the License.
  */
 
+import org.gradle.api.plugins.antlr.AntlrTask
+
 // Resolve the actual selected task graph, including integration runtime and
 // annotation processors. Gradle's dependencies report only fetches metadata.
 gradle.taskGraph.whenReady { graph ->
@@ -30,6 +32,15 @@ gradle.taskGraph.whenReady { graph ->
         if (task instanceof ScalaCompile) {
             task.scalaClasspath.files
             task.zincClasspath.files
+        }
+        // Iceberg removes ANTLR's generator from implementation. Only the
+        // runtime is on the compile/test classpaths, not tools such as ICU4J.
+        if (task instanceof AntlrTask) {
+            logger.lifecycle("Resolving ${task.path}: ${task.antlrClasspath.files.size()} generator entries")
+        }
+        if (task.name == 'shadowJar' && task.hasProperty('includedDependencies')) {
+            // Each Iceberg bundle can shade a different configuration.
+            logger.lifecycle("Resolving ${task.path}: ${task.includedDependencies.files.size()} shaded inputs")
         }
     }
 }
