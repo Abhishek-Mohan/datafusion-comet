@@ -119,7 +119,10 @@ jobs:
         run: |
           cd apache-spark
           rm -rf /root/.m2/repository/org/apache/parquet
+          # Test/update omits the compiler bridge and sbt-protoc executable.
+          # Core uses the same Scala and protoc versions as the SQL projects.
           NOLINT_ON_COMPILE=true ENABLE_COMET=true build/sbt -Dsbt.log.noformat=true -mem 3072 \
+            'core/scalaCompilerBridgeBinaryJar' 'core/protocExecutable' \
             'catalyst/Test/update' 'sql/Test/update' 'hive/Test/update'
 
       - name: Pre-compile Spark Test classes
