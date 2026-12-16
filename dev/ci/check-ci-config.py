@@ -139,6 +139,10 @@ BUILD_JOBS = {
 MVN_JOBS = BUILD_JOBS | {"delta_gate", "pyarrow_udf"}
 
 ROUTING_CASES = [
+    ([".github/workflows/ci_images.yml"], BUILD_JOBS - {"build_macos", "build_macos_full"}),
+    (["dev/ci/pilot/seed.sh"], BUILD_JOBS),
+    (["dev/ci/resolve-iceberg.gradle"], {"build_linux", "build_linux_full", "build_linux_all_profiles",
+                                        "build_macos", "build_macos_full", "iceberg_1_9", "iceberg_1_10", "iceberg_1_11"}),
     # The Maven wrapper and its config feed every job that runs ./mvnw: the
     # Linux/macOS builds, setup-spark-builder, the Iceberg `mvnw install`, the
     # Delta gate's effective-pom check and the PyArrow suite's `mvnw install`.
@@ -653,8 +657,7 @@ CHECKOUT_USES = re.compile(r"uses:\s*actions/checkout@")
 # file has to carry the guard.
 CACHE_REFRESH_WORKFLOW = WORKFLOWS / "pr_build_linux.yml"
 CACHE_REFRESH_JOBS = {
-    "lint": "gates build-native, and costs 40 seconds",
-    "build-native": "writes the cargo-ci cache (native/target, CI profile)",
+    "lint": "gates the TPC cache writers",
     "verify-benchmark-results-tpch": "writes the TPC-H SF=1 dataset and java-maven caches",
     "verify-benchmark-results-tpcds": "writes the TPC-DS SF=1 dataset and java-maven caches",
 }
@@ -677,7 +680,6 @@ CACHE_REFRESH_SCOPES = (
 # linux-test matrix needs run. See check_nightly_scope.
 NIGHTLY_JOBS = {
     "lint": "publishes the profile matrix that linux-test reads",
-    "build-native": "builds the native library the matrix loads",
     "linux-test": "the matrix itself",
 }
 NIGHTLY_GUARD = re.compile(r"^    if:.*inputs\.profiles\s*!=\s*'nightly'")
@@ -950,6 +952,26 @@ def check_event_policy():
 def check_compute():
     module = load_filters()
     failures = []
+    jobs = job_blocks(CI_WORKFLOW)
+    consumers = {
+        name: block for name, block in jobs.items()
+        if re.search(r'uses: \./\.github/workflows/(pr_build_linux|spark_sql_test_reusable|iceberg_spark_test_reusable)\.yml', block)
+    }
+    # A skipped prerequisite silently skips its entire reusable workflow.
+    selections = [module.compute(files, event) for event, files, _ in COMPUTE_CASES]
+    selections.extend({key: key in expected for key in module.POLICY} for _, expected in POLICY_CASES)
+    selections.extend({key: True} for key in module.POLICY)
+    for selected in selections:
+        context = {f'needs.changes.outputs.{k}': str(v).lower() for k, v in selected.items()}
+        context['needs.changes.outputs.linux_native'] = str(module.needs_linux_native(selected)).lower()
+        active = {name for name, block in consumers.items() if evaluate_condition(job_condition(block), context)}
+        if bool(active) != evaluate_condition(job_condition(jobs['linux_native']), context):
+            failures.append(f'native build and selected consumers {active} disagree for {selected}')
+        if evaluate_condition(job_condition(jobs['syntax']), context) != selected.get('build_linux_full', False):
+            failures.append(f'syntactic lint diverged from the full Linux tier: {selected}')
+    for name, block in consumers.items():
+        if 'needs: [changes, linux_native]' not in block or 'pilot-image: ${{ needs.changes.outputs.builder }}' not in block:
+            failures.append(f'{name} must use the shared builder and depend on linux_native')
     for event, files, expected in COMPUTE_CASES:
         actual = {job for job, flag in module.compute(files, event).items() if flag}
         if actual != expected:
@@ -1087,6 +1109,8 @@ def check_artifact_names():
         call_counts[called] = call_counts.get(called, 0) + 1
 
     failures = []
+    if artifact_names(CI_WORKFLOW)[0].count('native-lib-linux') != 1:
+        failures.append('ci.yml must publish exactly one native-lib-linux artifact')
     for path in sorted(WORKFLOWS.glob("*.y*ml")):
         uploads, downloads = artifact_names(path)
         if call_counts.get(path.name, 0) > 1:
@@ -1098,13 +1122,11 @@ def check_artifact_names():
                         f"(e.g. ${{{{ inputs.spark-full }}}}) so the parallel producers stay distinct"
                     )
         for name in downloads:
-            if name == 'pilot-native-${{ github.sha }}' and path.name in {
+            if name == 'native-lib-linux' and path.name in {
                 'pr_build_linux.yml', 'spark_sql_test_reusable.yml', 'iceberg_spark_test_reusable.yml',
             }:
-                # The fork caller publishes the pair before invoking ci.yml.
-                guard = "if: inputs.pilot-image != ''\n        uses: ./.github/actions/download-artifact-retry\n"
-                if name not in artifact_names(FORK_WORKFLOW)[0] or guard + f"        with:\n          name: {name}" not in path.read_text():
-                    failures.append(f'{path}: missing pilot native producer or image guard')
+                if name in uploads:
+                    failures.append(f'{path}: only ci.yml may produce {name}')
                 continue
             if name not in uploads:
                 failures.append(
@@ -1536,7 +1558,7 @@ def check_nightly_scope():
     commit: in the queue and the push run for the nightly, in the PR tier for
     a `run-all-spark-profiles` label run. The lints, the Rust tests, the
     Spark build and the TPC-H/TPC-DS runs would repeat a verdict, so every
-    job other than the three the matrix needs carries
+    job other than the two the matrix needs carries
     `if: ${{ inputs.profiles != 'nightly' }}`. Silent when broken, like the
     cache-refresh guard: the nightly just costs 100-odd runner-minutes more.
     """
@@ -1840,6 +1862,10 @@ def check_tpc_dataset_caches():
                     failures.append(f"{job}: dataset saves must be main-only")
     generator = Path("spark/src/test/scala/org/apache/spark/sql/GenTPCHData.scala")
     generator_text = generator.read_text(encoding="utf-8")
+    recipe = Path('dev/ci/pilot/tools.Dockerfile').read_text(encoding='utf-8')
+    for revision in GIT_COMMIT.findall(generator_text) + ([kit.group(1)] if kit else []):
+        if revision not in recipe:
+            failures.append(f'dependency image uses a different TPC generator than {revision}')
     if not (GIT_COMMIT.search(generator_text) and GIT_CHECKOUT.search(generator_text)):
         failures.append(
             f"{generator}: the tpch-dbgen checkout is not pinned to a commit, so "

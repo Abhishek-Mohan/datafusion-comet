@@ -43,8 +43,8 @@ name: PR Build (Linux)
 #
 # `nightly` is also a third mode. Whenever ci.yml passes it, the default
 # profile's pipeline has already run at this commit (in the queue and the push
-# run for the scheduled event, in the PR tier for a label run), so only `lint`,
-# `build-native` and the `linux-test` matrix run; every other job carries
+# run for the scheduled event, in the PR tier for a label run), so only `lint`
+# and the `linux-test` matrix run; every other job carries
 # `if: ${{ inputs.profiles != 'nightly' }}`.
 #
 # Keeping all three modes in this file is deliberate. The cache keys are the
@@ -85,9 +85,7 @@ env:
 
 jobs:
 
-  # Fast lint check - gates all other jobs. Runs in cache-refresh-only mode too:
-  # it is 40 seconds, and `build-native` `needs:` it, so skipping it would skip
-  # the job the push tier exists to run.
+  # The TPC cache writers depend on this even during a main refresh.
   lint:
     name: Lint
     runs-on: ubuntu-24.04
@@ -110,59 +108,6 @@ jobs:
         run: |
           rustup component add rustfmt
           cd native && cargo fmt --all -- --check
-
-  # Fast syntactic-only scalafix check. Parses sources without compiling, so it
-  # surfaces version-independent style issues (e.g. RedundantSyntax) in seconds,
-  # long before the lint-java matrix finishes its ~3.5 min build. The full rule
-  # set, including the semantic rules, runs in lint-java.
-  scalafix-syntactic:
-    name: Lint Scala (syntactic)
-    if: ${{ !inputs.cache-refresh-only && inputs.profiles != 'nightly' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Restore standalone Scalafix
-        if: inputs.pilot-image == ''
-        id: bundle
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/scalafix
-          key: scalafix-linux-x64-jdk21-cs2.1.27-${{ hashFiles('dev/ci/pilot/scalafix.sh') }}
-
-      - name: Setup coursier
-        if: inputs.pilot-image == '' && steps.bundle.outputs.cache-hit != 'true'
-        uses: coursier/setup-action@v3
-        with:
-          version: '2.1.27'
-          apps: ""
-          mirrors: |
-            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
-
-      - name: Fetch scalafix
-        if: inputs.pilot-image == '' && steps.bundle.outputs.cache-hit != 'true'
-        run: bash dev/ci/pilot/scalafix.sh fetch "$RUNNER_TEMP/scalafix"
-
-      - name: Pull verified lint image
-        if: inputs.pilot-image != ''
-        env:
-          TOKEN: ${{ github.token }}
-          IMAGE: ${{ inputs.pilot-image }}
-        run: |
-          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker pull "$IMAGE"
-
-      - name: Run syntactic scalafix check (no compile)
-        env:
-          IMAGE: ${{ inputs.pilot-image }}
-        run: |
-          if [[ -n "$IMAGE" ]]; then
-            docker run --rm --network=none -v "$PWD:/work:ro" -w /work -e JAVA_HOME=/opt/jdk21 \
-              "$IMAGE" bash dev/ci/pilot/scalafix.sh check /opt/scalafix
-          else
-            bash dev/ci/pilot/scalafix.sh check "$RUNNER_TEMP/scalafix"
-          fi
 
   lint-java:
     needs: lint
@@ -217,27 +162,26 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-java-maven-
 
-      # Split a Maven Central hiccup from a real lint violation. Maven has no
-      # offline mode here because the build resolves plugin and compiler
-      # artifacts as it goes, so retry only on download errors; lint violations
-      # and compile errors still fail on the first attempt.
+      # The image has the profile-specific Scala compiler and semantic plugins.
+      # Only a build without the image can retry dependency resolution.
       - name: Run scalafix check
         run: |
           dev/ci/mvn-retry.sh ./mvnw -B package -DskipTests scalafix:scalafix -Dscalafix.mode=CHECK \
             -Psemanticdb ${{ matrix.profile.maven_opts }}
 
       - name: Setup Node.js
+        if: inputs.pilot-image == ''
         uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Install prettier
-        run: |
-          npm install -g prettier
+        if: inputs.pilot-image == ''
+        run: npm install -g prettier@3.10.3
 
       - name: Run prettier
         run: |
-          npx prettier "**/*.md" --write
+          prettier "**/*.md" --write
 
       - name: Mark workspace as safe for git
         run: |
@@ -372,83 +316,7 @@ jobs:
             /root/.m2/repository
           key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}-celeborn-${{ matrix.celeborn_version }}
 
-  # Build native library once and share with all test jobs. Also the owner of
-  # main's `cargo-ci` cache entry, which is why it runs in cache-refresh-only
-  # mode: rebuilding native/target from cold costs every pull request ~20 min.
-  #
-  # The key covers the dependency set only. Keying on the Rust sources as well
-  # wrote a fresh ~1.4 GB entry on every push that touched Rust, which helped
-  # nobody (the workspace crates recompile either way) and pushed main's other
-  # entries out of the repository's 10 GB budget. See issue #6387.
-  build-native:
-    needs: lint
-    name: Build Native Library
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    container:
-      image: amd64/rust
-    steps:
-      - uses: actions/checkout@v7
-      - name: Setup Rust toolchain
-        if: inputs.pilot-image == ''
-        uses: ./.github/actions/setup-builder
-        with:
-          rust-version: ${{ env.RUST_VERSION }}
-          jdk-version: 17  # JDK only needed for JVM module proto generation
-
-      - name: Restore Cargo cache
-        if: inputs.pilot-image == ''
-        id: cargo-cache
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            native/target
-          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
-
-      - name: Build native library (CI profile)
-        if: inputs.pilot-image == ''
-        run: |
-          cd native
-          # CI profile: same overflow behavior as release, but faster compilation
-          # (no LTO, parallel codegen)
-          cargo build --profile ci
-        env:
-          RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
-
-      - name: Reuse the run's native libraries
-        if: inputs.pilot-image != ''
-        uses: ./.github/actions/download-artifact-retry
-        with:
-          name: pilot-native-${{ github.sha }}
-          path: native/target/ci/
-
-      - name: Upload native library
-        uses: ./.github/actions/upload-artifact-retry
-        with:
-          name: native-lib-linux
-          # libcomet_test_udfs is the cdylib CometNativeUdfSuite loads; it is built by the same
-          # cargo invocation and the suite finds it next to libcomet.
-          path: |
-            native/target/ci/libcomet.so
-            native/target/ci/libcomet_test_udfs.so
-          retention-days: 3
-
-      - name: Save Cargo cache
-        uses: actions/cache/save@v6
-        # The push run is the cache warmer (see the header), and it writes only
-        # when this dependency set has no entry yet. A scheduled run at the
-        # same sha would only re-archive an entry that already exists.
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            native/target
-          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
-
-  # Run Rust tests (runs in parallel with build-native, uses debug builds).
+  # Run Rust tests using debug builds.
   #
   # Deliberately uncached. A debug native/target is 4-5 GB, the largest entry
   # the repository ever held, and it kept main's `cargo-ci` entry, which the
@@ -477,9 +345,7 @@ jobs:
         uses: ./.github/actions/rust-test
 
   linux-test:
-    # `lint` is already upstream via build-native; it is listed here so this
-    # job can read its `profile-matrix` output.
-    needs: [lint, build-native]
+    needs: lint
     if: ${{ !inputs.cache-refresh-only }}
     strategy:
       matrix:
@@ -747,7 +613,7 @@ jobs:
   # the query run is skipped there; everything up to and including data
   # generation still has to happen for the dataset cache to exist.
   verify-benchmark-results-tpch:
-    needs: build-native
+    needs: lint
     name: Verify TPC-H Results
     if: ${{ inputs.profiles != 'nightly' }}
     runs-on: ubuntu-24.04
@@ -808,7 +674,9 @@ jobs:
       - name: Generate TPC-H data
         if: steps.cache-tpch.outputs.cache-hit != 'true'
         run: |
-          cd spark && MAVEN_OPTS='-Xmx20g' ../dev/ci/mvn-retry.sh ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCHData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="--location `pwd`/.. --scaleFactor $TPC_SCALE_FACTOR --numPartitions $TPC_NUM_PARTITIONS --overwrite"
+          dbgen=''
+          if [ "${COMET_PILOT:-}" = 1 ]; then dbgen='--dbgenDir /opt/tpch'; fi
+          cd spark && MAVEN_OPTS='-Xmx20g' ../dev/ci/mvn-retry.sh ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCHData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="$dbgen --location `pwd`/.. --scaleFactor $TPC_SCALE_FACTOR --numPartitions $TPC_NUM_PARTITIONS --overwrite"
 
       - name: Run TPC-H queries
         if: ${{ !inputs.cache-refresh-only }}
@@ -845,7 +713,7 @@ jobs:
   # there the three query passes are skipped and only the dataset generation and
   # the Maven cache remain.
   verify-benchmark-results-tpcds:
-    needs: build-native
+    needs: lint
     name: Verify TPC-DS Results
     if: ${{ inputs.profiles != 'nightly' }}
     runs-on: ubuntu-24.04
@@ -903,7 +771,7 @@ jobs:
         run: dev/ci/resolve-test-providers.sh
 
       - name: Checkout tpcds-kit
-        if: steps.cache-tpcds.outputs.cache-hit != 'true'
+        if: inputs.pilot-image == '' && steps.cache-tpcds.outputs.cache-hit != 'true'
         uses: actions/checkout@v7
         with:
           repository: databricks/tpcds-kit
@@ -911,7 +779,7 @@ jobs:
           path: ./tpcds-kit
 
       - name: Build tpcds-kit
-        if: steps.cache-tpcds.outputs.cache-hit != 'true'
+        if: inputs.pilot-image == '' && steps.cache-tpcds.outputs.cache-hit != 'true'
         run: |
           apt-get update && apt-get install -y yacc bison flex gcc-12 g++-12
           update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 120 --slave /usr/bin/g++ g++ /usr/bin/g++-12
@@ -920,7 +788,9 @@ jobs:
       - name: Generate TPC-DS data
         if: steps.cache-tpcds.outputs.cache-hit != 'true'
         run: |
-          cd spark && MAVEN_OPTS='-Xmx20g' ../dev/ci/mvn-retry.sh ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCDSData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="--dsdgenDir `pwd`/../tpcds-kit/tools --location `pwd`/../tpcds-sf-$TPC_SCALE_FACTOR --scaleFactor $TPC_SCALE_FACTOR --numPartitions $TPC_NUM_PARTITIONS"
+          tools="$PWD/tpcds-kit/tools"
+          if [ "${COMET_PILOT:-}" = 1 ]; then tools=/opt/tpcds; fi
+          cd spark && MAVEN_OPTS='-Xmx20g' ../dev/ci/mvn-retry.sh ../mvnw -B -Prelease exec:java -Dexec.mainClass="org.apache.spark.sql.GenTPCDSData" -Dexec.classpathScope="test" -Dexec.cleanupDaemonThreads="false" -Dexec.args="--dsdgenDir $tools --location `pwd`/../tpcds-sf-$TPC_SCALE_FACTOR --scaleFactor $TPC_SCALE_FACTOR --numPartitions $TPC_NUM_PARTITIONS"
 
       - name: Run TPC-DS queries (Sort merge join)
         if: ${{ !inputs.cache-refresh-only }}

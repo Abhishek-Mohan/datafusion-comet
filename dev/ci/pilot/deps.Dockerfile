@@ -16,8 +16,9 @@
 # under the License.
 
 FROM comet-tools
-COPY scalafix /opt/scalafix
 COPY wrapper /root/.m2/wrapper
 COPY repository /root/.m2/repository
-COPY crates /usr/local/cargo/registry/cache
-ENV COMET_PILOT=1 COURSIER_CACHE=/root/.cache/coursier/v1 GRADLE_USER_HOME=/root/.gradle
+COPY registry /usr/local/cargo/registry
+COPY git-db /usr/local/cargo/git/db
+ENV COMET_PILOT=1 CARGO_NET_OFFLINE=true PIP_NO_INDEX=1 NPM_CONFIG_OFFLINE=true \
+    COURSIER_CACHE=/root/.cache/coursier/v1 GRADLE_USER_HOME=/root/.gradle

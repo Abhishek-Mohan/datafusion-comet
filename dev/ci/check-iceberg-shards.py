@@ -124,6 +124,9 @@ def create_fixture(root, junit_classpath):
         plugins { id 'java' }
         repositories { mavenCentral() }
         dependencies { DEPENDENCIES }
+        tasks.register('resolveFixture') {
+          doLast { configurations.testRuntimeClasspath.files }
+        }
         test {
           useJUnitPlatform { excludeTags 'excluded-tag' }
           include '**/Test*.class'
@@ -212,8 +215,9 @@ def check(root, gradle, junit_classpath):
     results.mkdir()
     common = [gradle, "--project-dir", str(root), "--console=plain", "--no-daemon",
               "-Dorg.gradle.jvmargs=-Xmx256m", "--max-workers=2"]
-    if junit_classpath:
-        common.append("--offline")
+    if not junit_classpath:
+        subprocess.run(common + ['resolveFixture'], check=True)
+    common.append("--offline")
 
     def run(label, extra=(), task="test", expect_failure=False):
         # Never let an UP-TO-DATE or NO-SOURCE task reuse another run's reports.

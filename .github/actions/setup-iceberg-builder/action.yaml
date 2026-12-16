@@ -21,6 +21,15 @@ inputs:
   iceberg-version:
     description: 'The Apache Iceberg version (e.g., 1.8.1) to build'
     required: true
+  spark-version:
+    description: 'Spark profile for Gradle dependency resolution'
+    required: true
+  scala-version:
+    description: 'Scala binary version'
+    required: true
+  test-task:
+    description: 'Fully qualified Gradle test task'
+    required: true
 runs:
   using: "composite"
   steps:
@@ -45,7 +54,7 @@ runs:
       id: gradle
       uses: actions/cache/restore@v6
       with:
-        key: iceberg-gradle-linux-${{ inputs.iceberg-version }}-${{ hashFiles('dev/diffs/iceberg/*.diff', '.github/actions/maven-central-mirror/action.yaml', 'pom.xml') }}
+        key: iceberg-gradle-linux-${{ inputs.iceberg-version }}-${{ inputs.spark-version }}-${{ inputs.scala-version }}-${{ hashFiles('dev/diffs/iceberg/*.diff', '.github/actions/maven-central-mirror/action.yaml', 'pom.xml', 'dev/ci/resolve-iceberg.gradle') }}
         path: |
           /root/.gradle/caches/modules-2
           /root/.gradle/wrapper/dists
@@ -84,3 +93,19 @@ runs:
           echo "::warning::Gradle distribution download failed (attempt $attempt of 3); retrying in ${delay}s."
           sleep "$delay"
         done
+
+    - name: Resolve the selected Iceberg task graph before going offline
+      if: env.COMET_PILOT == '1'
+      shell: bash
+      env:
+        SPARK_VERSION: ${{ inputs.spark-version }}
+        SCALA_VERSION: ${{ inputs.scala-version }}
+        TASK: ${{ inputs.test-task }}
+      run: |
+        cd apache-iceberg
+        rm -rf /root/.m2/repository/org/apache/parquet
+        ENABLE_COMET=true ENABLE_COMET_ONHEAP=true COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT=1 \
+          ./gradlew --dry-run --init-script ../dev/ci/resolve-iceberg.gradle \
+            -DsparkVersions="$SPARK_VERSION" -DscalaVersion="$SCALA_VERSION" -DflinkVersions= -DkafkaVersions= \
+            "$TASK" -Pquick=true -x javadoc
+        echo 'ICEBERG_OFFLINE=--offline' >> "$GITHUB_ENV"

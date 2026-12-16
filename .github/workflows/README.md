@@ -39,8 +39,8 @@ caught there; only the runtime suites wait for the queue or the nightly.
 
 Heavy jobs have no `push` tier. The queue already tested the exact tree that
 lands, so re-running them on push to main would double the cost of every
-merge. Three jobs are still on `push`: `docs`, because it deploys to
-`asf-site` and has to run after the commit is on main, and `pr_build_linux` and
+merge. The jobs still on `push` are `docs`, because it deploys to
+`asf-site` and has to run after the commit is on main, and `linux_native`, `pr_build_linux` and
 `pr_build_macos`, because of `actions/cache` scoping. A pull request can only restore caches saved on its
 own branch or on `main`, and the queue runs on a throwaway
 `gh-readonly-queue/*` branch whose caches are deleted with it. Without a push
@@ -50,7 +50,7 @@ datasets do not depend on those files; the push run re-warms them only after
 eviction.
 
 Warming those caches is the only thing the push run is for, so on `push` the
-Linux build runs in **cache-refresh-only** mode: `build-native` and the two
+Linux build runs in **cache-refresh-only** mode: `linux_native` and the two
 TPC-H/TPC-DS jobs, each stopping once its cache entry is written, and nothing
 else. The lints, the Rust tests, the `linux-test` matrix and the TPC query runs
 are skipped, which takes the push tier from 587 runner-minutes to about 20.
@@ -367,8 +367,8 @@ commit no nightly has covered yet skips the suites that commit needs, lets the
 run go green, and then hands that green head to `nightly-base.py` as tomorrow's
 base, so the coverage is dropped for good.
 
-With `profiles: nightly`, `pr_build_linux.yml` runs only `lint`, `build-native`
-and the `linux-test` matrix; the lints, Rust tests, Spark build and TPC runs
+With `profiles: nightly`, `pr_build_linux.yml` runs only `lint`
+and the `linux-test` matrix; the other lints, Rust tests and TPC runs
 carry `if: ${{ inputs.profiles != 'nightly' }}` because the queue and the push
 run already produced those verdicts at the same commit. `check-ci-config.py`
 pins that the same way it pins the cache-refresh guard.
@@ -475,9 +475,10 @@ claimed by several producers at once. That breaks two things:
 
 So every artifact published by a reusable workflow that `ci.yml` calls more
 than once carries its version inputs, e.g.
-`native-lib-spark-4.1.3-jdk17`. `dev/ci/check-ci-config.py` enforces this,
-and also that every `download-artifact` name is produced by an upload in the
-same workflow.
+`jvm-compiled-spark-4.1.3-jdk17`. `dev/ci/check-ci-config.py` enforces this
+and checks producer and consumer names. The exception to same-workflow
+production is `native-lib-linux`: `ci.yml` produces it once for all Linux,
+Spark SQL and Iceberg callers, which must each depend on `linux_native`.
 
 ## Large caches are written on main only
 
@@ -604,13 +605,10 @@ which a local action needs; `dev/ci/check-ci-config.py` enforces that pairing
 for every `uses: ./.github/actions/...` in a workflow, and treats both
 spellings as a download when pairing consumers with producers.
 
-**Tool downloads.** `Lint Scala (syntactic)` splits the coursier download from
-the lint: a `Fetch scalafix` step retries a no-op `cs launch ... -- --version`
-three times, and the check itself then runs `cs launch --mode offline` against
-the populated cache, so a nonzero exit there can only be a lint violation.
-`preflight` retries the actionlint download the same way, and fetches the
-installer to a file rather than piping it into `bash` so a truncated download
-cannot run a partial script.
+**Tool downloads.** Syntactic lint restores a standalone Scalafix classpath or
+fetches it with Coursier before running with networking disabled. Preflight
+caches Apache RAT, Prettier and actionlint and checks their pinned hashes on
+both hits and misses. It always runs the checks themselves.
 
 Every one of these steps runs after the test verdict is already known, or
 before any test has started. Once `Required Checks` is a required context
@@ -671,25 +669,39 @@ mirror on Coursier 2.1.27. Only the fetch retries, with a two-minute limit per
 attempt. The check verifies the JAR checksums and runs the ordered classpath
 with JDK 21, without invoking a resolver.
 
-### Fork dependency image experiment
+### Linux dependency image experiment
 
-Only the named pilot branch in `ci_fork.yml` publishes to its fork's GHCR
-namespace. A cache entry stores the image digest, keyed on dependency and
-toolchain inputs. A cold producer builds the Linux toolchain, resolves the
-default Maven profile and test providers, and copies external Maven artifacts,
-Cargo package archives and the standalone linter into the image. The offline
-smoke test must accept clean Scala and reject an intentional violation. A warm
-producer pulls by digest. Both paths build the current checkout's two native
-libraries and share them only within this run. The image contains neither
-Comet build outputs nor the checkout. The pilot uses Temurin instead of Zulu.
+`ci_images.yml` builds a dependency image on upstream `main` when maintainers
+set `COMET_PUBLISH_CI_IMAGE=true`. Make the GHCR package public for anonymous
+fork reads. The named pilot push can also build its own isolated package for
+testing. No pull request or merge group publishes. The publisher trains in a
+disposable checkout, exports third-party Maven releases, the Maven wrapper,
+Cargo archives, indices and Git objects, and verifies a fresh native build and
+Maven install under `docker run --network=none` before publishing. The image
+includes Temurin 17 and 21, Python wheels installed in a virtual environment,
+Rust test tools, Prettier and the two pinned TPC generators. It contains no
+Comet checkout, Comet binaries or local snapshots.
 
-The three workflows keep their artifact names and retain their required
-intermediates for three days. Spark SQL passes the resolver cache to its test
-shards with the compiled sources. Iceberg shard one saves Gradle dependencies
-for subsequent runs. A failed seed stays red and the regular build can still
-run for comparison. To evaluate the experiment, check the producer's digest,
-image size, Cargo timing, mirror transfers, and the actual shard and test
-counts. Time the producer as well as the matrix.
+`ci.yml` uses the same selector for fork and upstream jobs. On a public
+registry miss (including a changed dependency graph), the original online
+toolchain and mirror path remains available. For a match, the resolver verifies
+the manifest digest and passes it to each consumer. An incomplete image fails
+offline; the check never retries online. `dev/ci/pilot/key.sh` defines the
+fingerprint. Update the corresponding recipe when adding a dependency, profile
+or generator. Check the publisher's reported size and digest on the next push.
+
+Linux, Spark SQL and Iceberg share one build of the current native code. Cargo
+uses `--frozen` after fetching missing inputs; image-backed Maven uses `-o`.
+Spark resolves the sbt test configurations before compiling and sends the
+resolver caches to the shards. Iceberg resolves the selected Gradle task
+classpath before `--offline` test execution. The sharding fixture resolves its
+own JUnit runtime separately. Required run artifacts last three days.
+
+The image verification and syntactic lint have network isolation. The full
+integration suites use resolver flags and still have networking for Spark and
+test services. Checkout, registry, cache and artifact transfers and the Spark
+and Iceberg preparation steps require network access. macOS and the separate
+contrib and benchmark workflows keep their own builders.
 
 ## Job timeouts
 

@@ -36,6 +36,11 @@ set -euo pipefail
 mvn_cmd="${1:?usage: mvn-retry.sh <mvnw> [args...]}"
 shift
 
+if [[ ${COMET_PILOT:-} == 1 ]]; then
+  # Retrying an incomplete offline image with -U cannot repair it.
+  exec "$mvn_cmd" -o "$@"
+fi
+
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
