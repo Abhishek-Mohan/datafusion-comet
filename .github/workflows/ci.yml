@@ -176,7 +176,15 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Cache the Apache RAT tool
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/apache-rat
+          key: apache-rat-${{ hashFiles('dev/release/run-rat.sh') }}
+
       - name: Apache RAT license check
+        env:
+          RAT_CACHE_DIR: ${{ runner.temp }}/apache-rat
         run: ./dev/release/check-rat.sh HEAD
 
       - name: Test JAR contents checker

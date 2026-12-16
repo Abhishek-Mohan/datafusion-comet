@@ -109,6 +109,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       image: ${{ steps.publish.outputs.image }}
+      warm: ${{ steps.base.outputs.image != '' }}
     env:
       REPOSITORY: ghcr.io/abhishek-mohan/comet-ci-pilot
     steps:
@@ -134,7 +135,7 @@ jobs:
           if [[ -s "$RUNNER_TEMP/pilot.digest" ]]; then
             digest=$(cat "$RUNNER_TEMP/pilot.digest")
             [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
-            if docker pull "$REPOSITORY@$digest"; then
+            if docker manifest inspect "$REPOSITORY@$digest" >/dev/null; then
               echo "image=$REPOSITORY@$digest" >> "$GITHUB_OUTPUT"
               exit 0
             fi
@@ -142,6 +143,7 @@ jobs:
           docker build -t comet-tools -f dev/ci/pilot/tools.Dockerfile dev/ci/pilot
           df -h /
       - name: Use Maven Central mirror
+        if: steps.base.outputs.image == ''
         uses: ./.github/actions/maven-central-mirror
       - name: Set up Coursier on a cold start
         if: steps.base.outputs.image == ''
@@ -154,24 +156,15 @@ jobs:
       - name: Resolve pinned linter
         if: steps.base.outputs.image == ''
         run: bash dev/ci/pilot/scalafix.sh fetch "$RUNNER_TEMP/seed/scalafix"
-      - name: Restore main's incremental Cargo build
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            native/target
-          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
       - name: Build this checkout's native libraries once and warm external dependencies
-        env:
-          BASE: ${{ steps.base.outputs.image || 'comet-tools' }}
+        if: steps.base.outputs.image == ''
         run: |
           mkdir -p "$RUNNER_TEMP/seed"
-          docker image inspect "$BASE" --format 'Build base: {{.Id}}'
           docker run --rm -v "$PWD:/work" -w /work -v "$RUNNER_TEMP/seed:/seed" \
             -v "$RUNNER_TEMP/maven-central-mirror-settings.xml:/mirror.xml:ro" \
-            -e MVNW_REPOURL -e MAVEN_ARGS='-gs /mirror.xml' "$BASE" bash dev/ci/pilot/seed.sh
+            -e MVNW_REPOURL -e MAVEN_ARGS='-gs /mirror.xml' comet-tools bash dev/ci/pilot/seed.sh
       - name: Upload native pair for this exact run
+        if: steps.base.outputs.image == ''
         uses: ./.github/actions/upload-artifact-retry
         with:
           name: pilot-native-${{ github.sha }}
@@ -185,10 +178,9 @@ jobs:
           df -h /
           docker build -t comet-seed -f dev/ci/pilot/deps.Dockerfile "$RUNNER_TEMP/seed"
       - name: Verify offline consumers and real lint failure
-        env:
-          IMAGE: ${{ steps.base.outputs.image || 'comet-seed' }}
+        if: steps.base.outputs.image == ''
         run: |
-          docker run --rm --network=none -v "$PWD:/work:ro" -w /work "$IMAGE" bash dev/ci/pilot/verify.sh
+          docker run --rm --network=none -v "$PWD:/work:ro" -w /work comet-seed bash dev/ci/pilot/verify.sh
       - name: Publish and verify digest
         id: publish
         env:
@@ -202,20 +194,56 @@ jobs:
             [[ $IMAGE == "$REPOSITORY@sha256:"* ]]
             docker pull "$IMAGE"
             echo "${IMAGE#*@}" > "$RUNNER_TEMP/pilot.digest"
+            docker image inspect "$IMAGE" --format 'Uncompressed size: {{.Size}} bytes' >> "$GITHUB_STEP_SUMMARY"
           fi
           echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
           echo "Verified builder: $IMAGE" >> "$GITHUB_STEP_SUMMARY"
-          docker image inspect "$IMAGE" --format 'Uncompressed size: {{.Size}} bytes' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/cache/save@v6
         if: steps.digest.outputs.cache-hit != 'true'
         with:
           key: pilot-digest-${{ steps.fingerprint.outputs.key }}
           path: ${{ runner.temp }}/pilot.digest
 
+  # Main writes gzip from a container. A restore on the host uses zstd,
+  # producing a different Actions cache version even with the identical key.
+  warm-native:
+    name: Build native pair in cached dependency image
+    needs: seed
+    if: needs.seed.outputs.warm == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.seed.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Restore main's incremental Cargo build
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Rebuild the current checkout
+        run: bash dev/ci/pilot/seed.sh
+      - name: Upload native pair for this exact run
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: pilot-native-${{ github.sha }}
+          path: |
+            native/target/ci/libcomet.so
+            native/target/ci/libcomet_test_udfs.so
+          retention-days: 3
+
   ci:
     name: Fork run
-    needs: [supersede, seed]
-    if: ${{ !cancelled() && github.repository != 'apache/datafusion-comet' }}
+    needs: [supersede, seed, warm-native]
+    if: ${{ !cancelled() && github.repository != 'apache/datafusion-comet' && needs.warm-native.result != 'failure' }}
     # The union of what ci.yml's jobs request, for the same reason as in
     # ci_label.yml: GitHub checks a called workflow's permissions against
     # this ceiling for every job when the run starts, including the ones this
