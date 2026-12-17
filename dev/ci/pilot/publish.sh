@@ -107,10 +107,7 @@ if (( ${#refs[@]} != ${#tags[@]} )); then
             -v "$HOME/.sbt/repositories:/root/.sbt/repositories:ro"
             -v "$HOME/.gradle/init.d/maven-central-mirror.gradle:/root/.gradle/init.d/maven-central-mirror.gradle:ro")
     "${run[@]}" "${mounts[@]}" -v "$checkout:/work/apache-$role" -v "$seed:/seed" comet-jvm bash "$recipe/$role.sh"
-    if find "$seed/$role" -type f \( -iname '*SNAPSHOT*.jar' -o -name 'comet-*.jar' \) -print -quit | grep -q .; then
-      echo "::error::Unexpected project output in the $role dependency store"
-      exit 1
-    fi
+    python3 "$recipe/check_store.py" "$seed/$role"
     docker build -t "comet-$role" --target "$role" -f "$recipe/integration.Dockerfile" "$seed"
     # Verify with a fresh external checkout; no sbt analysis or Gradle task outputs.
     git clone --quiet --no-local "$checkout" "$checkout-verify"

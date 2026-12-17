@@ -24,9 +24,28 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from pilot import lookup
+from pilot.check_store import check_store
 
 
 class DependencyImages(unittest.TestCase):
+    def test_release_and_snapshot_jars(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            release = root / 'dists/gradle-8.14.4/lib/gradle-snapshots-8.14.4.jar'
+            release.parent.mkdir(parents=True)
+            release.touch()
+            check_store(root)
+            for path in ['comet-spark-1.3.0.jar', 'lib-1.0-SNAPSHOT.jar',
+                         'lib-1.0-snapshot-tests.jar', '1.0-SNAPSHOT/hash/lib-1.0-20261217.080000-1.jar']:
+                with self.subTest(path=path):
+                    jar = root / path
+                    jar.parent.mkdir(parents=True, exist_ok=True)
+                    jar.touch()
+                    with self.assertRaises(SystemExit) as error:
+                        check_store(root)
+                    self.assertIn(path, str(error.exception))
+                    jar.unlink()
+
     def test_key_scope(self):
         script = Path(__file__).resolve().parent / 'pilot/key.sh'
         with tempfile.TemporaryDirectory() as folder:
