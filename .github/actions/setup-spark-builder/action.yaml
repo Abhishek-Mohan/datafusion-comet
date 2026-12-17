@@ -75,7 +75,7 @@ runs:
         PROFILES="-Pspark-${{inputs.spark-short-version}}" make release
 
     - name: Build Comet (Maven only, skip native)
-      if: ${{ inputs.skip-native-build == 'true' }}
+      if: inputs.skip-native-build == 'true' && (inputs.skip-spark-clone != 'true' || env.COMET_PILOT != '1')
       shell: bash
       run: |
         # Native library should already be in native/target/release/
@@ -83,23 +83,7 @@ runs:
 
     - name: Purge partial Maven cache entries
       shell: bash
-      run: |
-        # Comet's Maven phase resolves the dependency graph and downloads POMs
-        # for transitive artifacts whose JARs it never actually needs. When sbt
-        # then resolves Spark's deps, Coursier sees the POM in mavenLocal,
-        # declares the artifact "found locally", and fails on the missing JAR
-        # without falling back to Maven Central. Delete those partial entries
-        # so sbt re-fetches the full artifact remotely.
-        for repo in "$HOME/.m2/repository" /root/.m2/repository; do
-          [ -d "$repo" ] || continue
-          find "$repo" -name '*.pom' | while read -r pom; do
-            jar="${pom%.pom}.jar"
-            [ -f "$jar" ] && continue
-            grep -q '<packaging>jar</packaging>\|<packaging>bundle</packaging>' "$pom" 2>/dev/null || continue
-            rm -f "$pom" "${pom}.sha1" "${pom%.pom}.pom.lastUpdated" \
-              "$(dirname "$pom")/_remote.repositories"
-          done
-        done
+      run: bash dev/ci/purge-spark-maven.sh
 
     # No Spark SQL workflow has a push-to-main tier today, so in practice this
     # never fires. The guard is here so the step starts writing if one is ever
@@ -108,7 +92,7 @@ runs:
     # evicts main's from the shared budget. See "Large caches are written on
     # main only" in ../../workflows/README.md.
     - name: Save Maven dependencies
-      if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+      if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v4
       with:
         path: |

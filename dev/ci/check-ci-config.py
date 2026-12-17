@@ -141,6 +141,7 @@ MVN_JOBS = BUILD_JOBS | {"delta_gate", "pyarrow_udf"}
 ROUTING_CASES = [
     ([".github/workflows/ci_images.yml"], BUILD_JOBS - {"build_macos", "build_macos_full"}),
     (["dev/ci/pilot/seed.sh"], BUILD_JOBS),
+    (["dev/ci/purge-spark-maven.sh"], BUILD_JOBS - {"iceberg_1_9", "iceberg_1_10", "iceberg_1_11"}),
     (["dev/ci/resolve-iceberg.gradle"], {"build_linux", "build_linux_full", "build_linux_all_profiles",
                                         "build_macos", "build_macos_full", "iceberg_1_9", "iceberg_1_10", "iceberg_1_11"}),
     # The Maven wrapper and its config feed every job that runs ./mvnw: the
@@ -969,9 +970,20 @@ def check_compute():
             failures.append(f'native build and selected consumers {active} disagree for {selected}')
         if evaluate_condition(job_condition(jobs['syntax']), context) != selected.get('build_linux_full', False):
             failures.append(f'syntactic lint diverged from the full Linux tier: {selected}')
+    roles = {
+        'spark_3_5': 'legacy', 'spark_4_0': 'checks', 'spark_4_1': 'spark', 'spark_4_2': 'checks',
+        'iceberg_1_9': 'legacy', 'iceberg_1_10': 'legacy', 'iceberg_1_11': 'iceberg',
+    }
+    if set(consumers) != set(roles) | {'pr_build_linux'}:
+        failures.append('update the dependency image mapping for each Linux, Spark and Iceberg caller')
     for name, block in consumers.items():
-        if 'needs: [changes, linux_native]' not in block or 'pilot-image: ${{ needs.changes.outputs.builder }}' not in block:
-            failures.append(f'{name} must use the shared builder and depend on linux_native')
+        selector = ('images: ${{ needs.changes.outputs.images }}' if name == 'pr_build_linux'
+                    else 'pilot-image: ${{ fromJSON(needs.changes.outputs.images).' + roles.get(name, 'unknown'))
+        if 'needs: [changes, linux_native]' not in block or selector not in block:
+            failures.append(f'{name} must use the matching dependency image and depend on linux_native')
+    for job, role, version in [('spark_4_1', 'spark', '4.1.3'), ('iceberg_1_11', 'iceberg', '1.11.0')]:
+        if f"{role}-full: '{version}'" not in consumers.get(job, ''):
+            failures.append(f'update the pinned {role} dependency image and offline verifier for {job}')
     for event, files, expected in COMPUTE_CASES:
         actual = {job for job, flag in module.compute(files, event).items() if flag}
         if actual != expected:

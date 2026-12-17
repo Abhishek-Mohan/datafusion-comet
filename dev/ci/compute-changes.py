@@ -426,6 +426,8 @@ for name, patterns in FILTERS.items():
         patterns.extend(['.github/workflows/ci_images.yml', 'dev/ci/pilot/**'])
     if name.startswith('iceberg_'):
         patterns.append('dev/ci/resolve-iceberg.gradle')
+    if name.startswith('spark_'):
+        patterns.append('dev/ci/purge-spark-maven.sh')
 
 FILTERS["spark_4_1_hive"] = FILTERS["spark_4_1"]
 FILTERS["build_linux_full"] = FILTERS["build_linux"]

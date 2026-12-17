@@ -209,14 +209,16 @@ def read_cases(root, task):
     return cases
 
 
-def check(root, gradle, junit_classpath):
+def check(root, gradle, junit_classpath, resolve_only=False):
     create_fixture(root, junit_classpath)
     results = root / "results"
     results.mkdir()
     common = [gradle, "--project-dir", str(root), "--console=plain", "--no-daemon",
               "-Dorg.gradle.jvmargs=-Xmx256m", "--max-workers=2"]
-    if not junit_classpath:
+    if not junit_classpath and not os.environ.get('COMET_ICEBERG_SEED'):
         subprocess.run(common + ['resolveFixture'], check=True)
+    if resolve_only:
+        return
     common.append("--offline")
 
     def run(label, extra=(), task="test", expect_failure=False):
@@ -290,6 +292,7 @@ def main():
     parser.add_argument("--junit-classpath")
     parser.add_argument("--work-dir", type=Path)
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--resolve-only', action='store_true', help='prepare JUnit for the dependency image')
     mode.add_argument("--github-output", type=Path)
     mode.add_argument("--manifests", type=Path)
     parser.add_argument("--task", help="Expected Gradle task path when checking real manifests")
@@ -307,10 +310,10 @@ def main():
         parser.error(f"Gradle executable not found: {args.gradle}")
     if args.work_dir:
         args.work_dir.mkdir(parents=True, exist_ok=False)
-        check(args.work_dir.resolve(), gradle, args.junit_classpath)
+        check(args.work_dir.resolve(), gradle, args.junit_classpath, args.resolve_only)
     else:
         with tempfile.TemporaryDirectory(prefix="comet-iceberg-shards-") as tmp:
-            check(Path(tmp), gradle, args.junit_classpath)
+            check(Path(tmp), gradle, args.junit_classpath, args.resolve_only)
 
 
 if __name__ == "__main__":

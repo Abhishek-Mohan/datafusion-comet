@@ -16,8 +16,9 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Resolve only the public upstream tag for this dependency graph, once per run."""
+"""Resolve public, dependency-specific Apache tags to immutable references."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import subprocess
@@ -27,24 +28,35 @@ from urllib.request import Request, urlopen
 REPO = 'apache/datafusion-comet/ci-deps'
 
 
-def resolve(tag):
-    with urlopen(f'https://ghcr.io/token?service=ghcr.io&scope=repository:{REPO}:pull', timeout=8) as response:
-        token = json.load(response)['token']
+def resolve(tag, token):
     request = Request(f'https://ghcr.io/v2/{REPO}/manifests/{tag}', headers={
         'Authorization': f'Bearer {token}',
         'Accept': 'application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, '
                   'application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json',
     })
-    with urlopen(request, timeout=8) as response:
-        digest = 'sha256:' + hashlib.sha256(response.read()).hexdigest()
-        if response.headers.get('Docker-Content-Digest') != digest:
-            sys.exit('Dependency image manifest digest mismatch')
-    return f'ghcr.io/{REPO}@{digest}'
+    try:
+        with urlopen(request, timeout=8) as response:
+            digest = 'sha256:' + hashlib.sha256(response.read()).hexdigest()
+            if response.headers.get('Docker-Content-Digest') != digest:
+                sys.exit('Dependency image manifest digest mismatch')
+        return f'ghcr.io/{REPO}@{digest}'
+    except OSError as error:
+        print(f'No public image for {tag} ({error}); using regular setup.', file=sys.stderr)
+        return ''
+
+
+def images():
+    tags = subprocess.check_output(['bash', 'dev/ci/pilot/key.sh'], text=True).splitlines()
+    try:
+        with urlopen(f'https://ghcr.io/token?service=ghcr.io&scope=repository:{REPO}:pull', timeout=8) as response:
+            token = json.load(response)['token']
+    except (OSError, KeyError, ValueError) as error:
+        print(f'Public images unavailable ({error}); using regular setup.', file=sys.stderr)
+        return {}
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        refs = pool.map(lambda tag: resolve(tag, token), tags)
+        return {tag.split('-')[0]: ref for tag, ref in zip(tags, refs) if ref}
 
 
 if __name__ == '__main__':
-    key = subprocess.check_output(['bash', 'dev/ci/pilot/key.sh'], text=True).strip()
-    try:
-        print(resolve(key))
-    except (OSError, KeyError, ValueError) as error:
-        print(f'No public image for {key} ({error}); using normal dependency resolution.', file=sys.stderr)
+    print(json.dumps(images(), separators=(',', ':')))

@@ -56,9 +56,9 @@ name: PR Build (Linux)
 on:
   workflow_call:
     inputs:
-      pilot-image:
+      images:
         type: string
-        default: ''
+        default: '{}'
       cache-refresh-only:
         description: >-
           Populate main's actions/cache entries without running any lint or
@@ -116,28 +116,34 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ${{ inputs.pilot-image || 'amd64/rust' }}
+      image: ${{ fromJSON(inputs.images)[matrix.profile.builder] || 'amd64/rust' }}
       env:
         JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
     strategy:
       matrix:
         profile:
           - name: "Spark 3.5, JDK 17, Scala 2.12"
+            builder: legacy
             java_version: "17"
             maven_opts: "-Pspark-3.5 -Pscala-2.12"
           - name: "Spark 4.0, JDK 17"
+            builder: checks
             java_version: "17"
             maven_opts: "-Pspark-4.0"
           - name: "Spark 4.0, JDK 21"
+            builder: checks
             java_version: "21"
             maven_opts: "-Pspark-4.0"
           - name: "Spark 4.1, JDK 17"
+            builder: checks
             java_version: "17"
             maven_opts: "-Pspark-4.1"
           - name: "Spark 4.2, JDK 17"
+            builder: checks
             java_version: "17"
             maven_opts: "-Pspark-4.2"
           - name: "Spark 4.3, JDK 17"
+            builder: checks
             java_version: "17"
             maven_opts: "-Pspark-4.3"
       fail-fast: false
@@ -151,7 +157,7 @@ jobs:
           jdk-version: ${{ matrix.profile.java_version }}
 
       - name: Restore Maven dependencies
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -170,13 +176,13 @@ jobs:
             -Psemanticdb ${{ matrix.profile.maven_opts }}
 
       - name: Setup Node.js
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Install prettier
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         run: npm install -g prettier@3.10.3
 
       - name: Run prettier
@@ -196,7 +202,7 @@ jobs:
       # it evicts main's from the shared budget. See "Large caches are written
       # on main only" in README.md.
       - name: Save Maven dependencies
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |
@@ -218,7 +224,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ${{ inputs.pilot-image || 'amd64/rust' }}
+      image: ${{ fromJSON(inputs.images).legacy || 'amd64/rust' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -229,7 +235,7 @@ jobs:
           jdk-version: 17
 
       - name: Restore Maven dependencies
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -248,7 +254,7 @@ jobs:
       # it evicts main's from the shared budget. See "Large caches are written
       # on main only" in README.md.
       - name: Save Maven dependencies
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |
@@ -263,7 +269,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
-      image: ${{ inputs.pilot-image || 'amd64/rust' }}
+      image: ${{ fromJSON(inputs.images).legacy || 'amd64/rust' }}
       env:
         JAVA_TOOL_OPTIONS: --add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED
     strategy:
@@ -280,7 +286,7 @@ jobs:
           jdk-version: 17
 
       - name: Restore Maven dependencies
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -308,7 +314,7 @@ jobs:
       # it evicts main's from the shared budget. See "Large caches are written
       # on main only" in README.md.
       - name: Save Maven dependencies
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |
@@ -331,7 +337,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: ${{ inputs.pilot-image || 'amd64/rust' }}
+      image: ${{ fromJSON(inputs.images).native || 'amd64/rust' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -566,7 +572,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      image: ${{ inputs.pilot-image || 'amd64/rust' }}
+      image: ${{ fromJSON(inputs.images)[startsWith(matrix.profile.name, 'Spark 3.5,') && 'legacy' || startsWith(matrix.profile.name, 'Spark 4.1,') && 'jvm' || 'checks'] || 'amd64/rust' }}
       env:
         JAVA_TOOL_OPTIONS: '--add-exports=java.base/sun.nio.ch=ALL-UNNAMED --add-exports=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED'
 
@@ -588,7 +594,7 @@ jobs:
 
       # Restore cargo registry cache (for any cargo commands that might run)
       - name: Restore Cargo registry
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -619,7 +625,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: ${{ inputs.pilot-image || 'amd64/rust' }}
+      # Main still warms the Maven fallback for PRs that change a dependency.
+      image: ${{ !inputs.cache-refresh-only && fromJSON(inputs.images).jvm || 'amd64/rust' }}
     env:
       TPC_SCALE_FACTOR: 1
       TPC_NUM_PARTITIONS: 1
@@ -640,7 +647,7 @@ jobs:
           path: native/target/release/
 
       - name: Restore Maven dependencies
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -668,7 +675,7 @@ jobs:
       # The save below writes the entry every test job restores, and a build
       # with -DskipTests never loads the providers those test phases need.
       - name: Resolve the Surefire and Failsafe JUnit 4 providers
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
         run: dev/ci/resolve-test-providers.sh
 
       - name: Generate TPC-H data
@@ -699,7 +706,7 @@ jobs:
       # it evicts main's from the shared budget. See "Large caches are written
       # on main only" in README.md.
       - name: Save Maven dependencies
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |
@@ -719,7 +726,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: ${{ inputs.pilot-image || 'amd64/rust' }}
+      image: ${{ !inputs.cache-refresh-only && fromJSON(inputs.images).jvm || 'amd64/rust' }}
     env:
       TPC_SCALE_FACTOR: 1
       TPC_NUM_PARTITIONS: 1
@@ -740,7 +747,7 @@ jobs:
           path: native/target/release/
 
       - name: Restore Maven dependencies
-        if: inputs.pilot-image == ''
+        if: env.COMET_PILOT != '1'
         id: maven-cache
         uses: actions/cache/restore@v6
         with:
@@ -767,11 +774,11 @@ jobs:
       # The save below writes the entry every test job restores, and a build
       # with -DskipTests never loads the providers those test phases need.
       - name: Resolve the Surefire and Failsafe JUnit 4 providers
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
         run: dev/ci/resolve-test-providers.sh
 
       - name: Checkout tpcds-kit
-        if: inputs.pilot-image == '' && steps.cache-tpcds.outputs.cache-hit != 'true'
+        if: env.COMET_PILOT != '1' && steps.cache-tpcds.outputs.cache-hit != 'true'
         uses: actions/checkout@v7
         with:
           repository: databricks/tpcds-kit
@@ -779,7 +786,7 @@ jobs:
           path: ./tpcds-kit
 
       - name: Build tpcds-kit
-        if: inputs.pilot-image == '' && steps.cache-tpcds.outputs.cache-hit != 'true'
+        if: env.COMET_PILOT != '1' && steps.cache-tpcds.outputs.cache-hit != 'true'
         run: |
           apt-get update && apt-get install -y yacc bison flex gcc-12 g++-12
           update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-12 120 --slave /usr/bin/g++ g++ /usr/bin/g++-12
@@ -834,7 +841,7 @@ jobs:
       # it evicts main's from the shared budget. See "Large caches are written
       # on main only" in README.md.
       - name: Save Maven dependencies
-        if: ${{ github.ref == 'refs/heads/main' && steps.maven-cache.outputs.cache-hit != 'true' }}
+        if: ${{ github.ref == 'refs/heads/main' && env.COMET_PILOT != '1' && steps.maven-cache.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v6
         with:
           path: |

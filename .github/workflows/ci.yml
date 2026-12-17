@@ -272,6 +272,9 @@ jobs:
       - name: Check CI config invariants
         run: python3 dev/ci/check-ci-config.py
 
+      - name: Test dependency image selection
+        run: python3 dev/ci/test-pilot-images.py
+
       - name: Check docs site copy
         run: |
           if ! command -v rsync; then
@@ -306,7 +309,7 @@ jobs:
       contents: read
     outputs:
       linux_native: ${{ steps.compute.outputs.linux_native }}
-      builder: ${{ steps.image.outputs.builder }}
+      images: ${{ steps.image.outputs.images }}
       build_linux:  ${{ steps.compute.outputs.build_linux }}
       build_linux_full: ${{ steps.compute.outputs.build_linux_full }}
       build_linux_all_profiles: ${{ steps.compute.outputs.build_linux_all_profiles }}
@@ -409,19 +412,15 @@ jobs:
           cat changed_files.txt
           python3 dev/ci/compute-changes.py changed_files.txt >> "$GITHUB_OUTPUT"
 
-      - name: Select dependency image for this checkout
+      - name: Select dependency images for this checkout
         id: image
         if: steps.compute.outputs.linux_native == 'true'
         env:
           PILOT: ${{ inputs.pilot-image }}
         run: |
           set -eu
-          if [ -n "$PILOT" ]; then
-            echo "builder=$PILOT" >> "$GITHUB_OUTPUT"
-          else
-            image=$(python3 dev/ci/pilot/lookup.py)
-            echo "builder=$image" >> "$GITHUB_OUTPUT"
-          fi
+          if [ -z "$PILOT" ]; then PILOT=$(python3 dev/ci/pilot/lookup.py); fi
+          echo "images=$PILOT" >> "$GITHUB_OUTPUT"
 
   syntax:
     name: Lint Scala (syntactic)
@@ -460,7 +459,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     container:
-      image: ${{ needs.changes.outputs.builder || 'amd64/rust' }}
+      image: ${{ fromJSON(needs.changes.outputs.images).native || 'amd64/rust' }}
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-builder
@@ -477,7 +476,7 @@ jobs:
             native/target
           key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
       - name: Fetch locked dependencies on an image miss
-        if: needs.changes.outputs.builder == ''
+        if: env.COMET_PILOT != '1'
         working-directory: native
         run: cargo fetch --locked --target x86_64-unknown-linux-gnu
       - name: Compile this checkout offline
@@ -549,7 +548,7 @@ jobs:
     if: needs.changes.outputs.build_linux == 'true' || needs.changes.outputs.build_linux_all_profiles == 'true'
     uses: ./.github/workflows/pr_build_linux.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      images: ${{ needs.changes.outputs.images }}
       cache-refresh-only: ${{ needs.changes.outputs.build_linux_full != 'true' && needs.changes.outputs.build_linux_all_profiles != 'true' }}
       profiles: >-
         ${{ needs.changes.outputs.build_linux_all_profiles != 'true' && 'pr'
@@ -617,7 +616,7 @@ jobs:
     if: needs.changes.outputs.spark_3_5 == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).legacy || '' }}
       spark-short: '3.5'
       spark-full: '3.5.9'
       java: 17
@@ -667,7 +666,7 @@ jobs:
     if: needs.changes.outputs.spark_4_0 == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).checks || '' }}
       spark-short: '4.0'
       spark-full: '4.0.4'
       java: 17
@@ -683,7 +682,7 @@ jobs:
     if: needs.changes.outputs.spark_4_1 == 'true' || needs.changes.outputs.spark_4_1_hive == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).spark || fromJSON(needs.changes.outputs.images).jvm || '' }}
       spark-short: '4.1'
       spark-full: '4.1.3'
       java: 17
@@ -702,7 +701,7 @@ jobs:
     if: needs.changes.outputs.spark_4_2 == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).checks || '' }}
       spark-short: '4.2'
       spark-full: '4.2.0'
       java: 17
@@ -714,7 +713,7 @@ jobs:
     if: needs.changes.outputs.iceberg_1_9 == 'true'
     uses: ./.github/workflows/iceberg_spark_test_reusable.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).legacy || '' }}
       iceberg-short: '1.9'
       iceberg-full: '1.9.1'
       spark-short: '3.5'
@@ -728,7 +727,7 @@ jobs:
     if: needs.changes.outputs.iceberg_1_10 == 'true'
     uses: ./.github/workflows/iceberg_spark_test_reusable.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).legacy || '' }}
       iceberg-short: '1.10'
       iceberg-full: '1.10.0'
       spark-short: '3.5'
@@ -745,7 +744,7 @@ jobs:
     if: needs.changes.outputs.iceberg_1_11 == 'true'
     uses: ./.github/workflows/iceberg_spark_test_reusable.yml
     with:
-      pilot-image: ${{ needs.changes.outputs.builder }}
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).iceberg || fromJSON(needs.changes.outputs.images).jvm || '' }}
       iceberg-short: '1.11'
       iceberg-full: '1.11.0'
       spark-short: '4.1'

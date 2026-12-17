@@ -671,36 +671,45 @@ with JDK 21, without invoking a resolver.
 
 ### Linux dependency image experiment
 
-`ci_images.yml` builds a dependency image on upstream `main` when maintainers
+`ci_images.yml` publishes dependency images on upstream `main` when maintainers
 set `COMET_PUBLISH_CI_IMAGE=true`. Make the GHCR package public for anonymous
 fork reads. The named pilot push can also build its own isolated package for
 testing. No pull request or merge group publishes. The publisher trains in a
-disposable checkout, exports third-party Maven releases, the Maven wrapper,
-Cargo archives, indices and Git objects, and verifies a fresh native build and
-Maven install under `docker run --network=none` before publishing. The image
-includes Temurin 17 and 21, Python wheels installed in a virtual environment,
-Rust test tools, Prettier and the two pinned TPC generators. It contains no
-Comet checkout, Comet binaries or local snapshots.
+disposable checkout and checks each new image with `docker run --network=none`.
+It exports only dependency stores and tools. No image carries the Comet source
+tree, compiled Comet libraries, Maven reactor snapshots or test outputs.
 
-`ci.yml` uses the same selector for fork and upstream jobs. On a public
-registry miss (including a changed dependency graph), the original online
-toolchain and mirror path remains available. For a match, the resolver verifies
-the manifest digest and passes it to each consumer. An incomplete image fails
-offline; the check never retries online. `dev/ci/pilot/key.sh` defines the
-fingerprint. Update the corresponding recipe when adding a dependency, profile
-or generator. Check the publisher's reported size and digest on the next push.
+| Image   | Consumers and inputs                                                                                    |
+| ------- | ------------------------------------------------------------------------------------------------------- |
+| native  | Rust build and tests: Cargo registry, Git objects, Python, Rust tools, common module dependencies       |
+| jvm     | Default Linux tests and TPC: Temurin 17, Maven wrapper, default profile, test providers and generators  |
+| legacy  | Spark 3.5 profiles, strict warnings, Delta compile and Celeborn checks; adds Scala 2.12 and 2.13 inputs |
+| checks  | Spark 4.x lint and non-default profiles; adds JDK 21, compiler plugins and Prettier                     |
+| spark   | Spark 4.1.3: adds sbt, Ivy, Coursier, compiler bridge and protoc to jvm                                 |
+| iceberg | Iceberg 1.11.0: adds Gradle distribution, all three task graphs and shard fixture dependencies to jvm   |
+
+`ci.yml` uses the same selectors for fork and upstream jobs. On a public
+registry miss the original toolchain and mirror path remains available. Each
+matching image is pulled by digest. A missing dependency in an image fails the
+offline check without a network retry. `dev/ci/pilot/key.sh` fingerprints each
+family independently: a Cargo lockfile change invalidates native, and a Spark
+or Iceberg patch change invalidates its integration layer. Keep the pinned
+source revisions, profile training commands and launcher checksums in sync
+when changing versions. Count publication separately from steady-state CI.
 
 Linux, Spark SQL and Iceberg share one build of the current native code. Cargo
 uses `--frozen` after fetching missing inputs; image-backed Maven uses `-o`.
-Spark resolves the sbt test configurations before compiling and sends the
-resolver caches to the shards. Iceberg resolves the selected Gradle task
-classpath before `--offline` test execution. The sharding fixture resolves its
-own JUnit runtime separately. Required run artifacts last three days.
+The Spark build passes its Comet install to the shards with the compiled Spark
+tree. Iceberg prepares one Comet install per Spark, Scala, Iceberg and JDK
+tuple and passes it to all six workers. These are artifacts of the current
+run, retained for three days. Each consumer still runs its own tests. The
+default integration images pre-resolve sbt and Gradle before publication;
+other profiles use a preparation phase before offline tests.
 
 The image verification and syntactic lint have network isolation. The full
 integration suites use resolver flags and still have networking for Spark and
-test services. Checkout, registry, cache and artifact transfers and the Spark
-and Iceberg preparation steps require network access. macOS and the separate
+test services. Checkout, registry, cache and artifact transfers and cold
+dependency preparation require network access. macOS and the separate
 contrib and benchmark workflows keep their own builders.
 
 ## Job timeouts

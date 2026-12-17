@@ -102,8 +102,15 @@ jobs:
           spark-short-version: ${{ inputs.spark-short }}
           skip-native-build: true
 
+      - name: Stage the image's pinned sbt launcher
+        if: env.COMET_SPARK_SEED != ''
+        run: |
+          test "$COMET_SPARK_SEED" = '${{ inputs.spark-full }}'
+          cp /opt/spark-tools/sbt-launch-*.jar apache-spark/build/
+          test -s "apache-spark/build/sbt-launch-$(sed -n 's/^sbt.version=//p' apache-spark/project/build.properties).jar"
+
       - name: Restore Spark resolver inputs
-        if: inputs.pilot-image != ''
+        if: inputs.pilot-image != '' && env.COMET_SPARK_SEED == ''
         uses: actions/cache@v6
         with:
           key: sbt-linux-${{ inputs.spark-full }}-jdk${{ inputs.java }}-${{ hashFiles('dev/diffs/*.diff', 'pom.xml', '.github/actions/maven-central-mirror/action.yaml') }}
@@ -114,7 +121,7 @@ jobs:
             apache-spark/build/sbt-launch-*.jar
 
       - name: Resolve Spark build and test dependencies
-        if: inputs.pilot-image != ''
+        if: inputs.pilot-image != '' && env.COMET_SPARK_SEED == ''
         shell: bash
         run: |
           cd apache-spark
@@ -181,9 +188,13 @@ jobs:
 
       - name: Pack apache-spark/ (sources + compiled output)
         run: |
-          # Carry the resolved sbt launcher and Coursier inputs to all shards.
-          # Never ship Maven local, the checkout's credentials or sbt servers.
+          # Reuse only the current run's reactor install. Spark resolves Comet
+          # from Maven local; Zinc retains those exact paths in its analysis.
           if [ "${COMET_PILOT:-}" = 1 ]; then
+            test -d /root/.m2/repository/org/apache/datafusion
+            tar -cf apache-spark/comet-install.tar -C /root/.m2/repository org/apache/datafusion
+          fi
+          if [ "${COMET_PILOT:-}" = 1 ] && [ -z "${COMET_SPARK_SEED:-}" ]; then
             mkdir -p /root/.ivy2/cache
             tar -cf spark-resolver.tar -C /root .sbt/boot .cache/coursier/v1 .ivy2/cache
             du -h spark-resolver.tar
@@ -242,6 +253,11 @@ jobs:
           tar -xzpf apache-spark.tar.gz
           rm -f apache-spark.tar.gz
           if [ "${COMET_PILOT:-}" = 1 ]; then
+            tar -xf apache-spark/comet-install.tar -C /root/.m2/repository
+            rm apache-spark/comet-install.tar
+            test -d /root/.m2/repository/org/apache/datafusion
+          fi
+          if [ "${COMET_PILOT:-}" = 1 ] && [ -z "${COMET_SPARK_SEED:-}" ]; then
             tar -xf apache-spark/spark-resolver.tar -C /root
             rm apache-spark/spark-resolver.tar
           fi
