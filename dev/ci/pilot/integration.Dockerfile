@@ -16,6 +16,7 @@
 # under the License.
 
 FROM comet-jvm AS spark
+COPY spark/poms /root/.m2/repository
 COPY spark/boot /root/.sbt/boot
 COPY spark/ivy /root/.ivy2/cache
 COPY spark/coursier /root/.cache/coursier/v1

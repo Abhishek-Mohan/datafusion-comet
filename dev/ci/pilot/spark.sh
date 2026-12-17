@@ -44,3 +44,27 @@ cp -a /root/.sbt/boot /seed/spark/boot
 cp -a /root/.ivy2/cache /seed/spark/ivy
 cp -a "$COURSIER_CACHE" /seed/spark/coursier
 find /seed/spark -name '*.lock' -delete
+
+# sbt-pom-reader uses its own Maven resolver with repository ID "central".
+# The base image's "google-maven-central" record alone makes a cached parent
+# POM unavailable to that resolver. Keep the records produced by Spark itself.
+python3 - <<'PY'
+from pathlib import Path
+from shutil import copy2
+
+repository = Path('/root/.m2/repository')
+destination = Path('/seed/spark/poms')
+destination.mkdir()
+for marker in repository.rglob('_remote.repositories'):
+    relative = marker.parent.relative_to(repository)
+    if relative.parts[:3] == ('org', 'apache', 'datafusion') or 'SNAPSHOT' in str(relative):
+        continue
+    records = marker.read_text().splitlines()
+    for pom in marker.parent.glob('*.pom'):
+        if f'{pom.name}>central=' in records:
+            target = destination / relative
+            target.mkdir(parents=True, exist_ok=True)
+            copy2(pom, target)
+            copy2(marker, target)
+            print(f'Preserving sbt-pom-reader input: {relative / pom.name}')
+PY
