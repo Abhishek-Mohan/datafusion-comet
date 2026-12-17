@@ -21,9 +21,27 @@ inputs:
   iceberg-version:
     description: 'The Apache Iceberg version (e.g., 1.8.1) to build'
     required: true
+  spark-version:
+    description: 'Spark profile for Gradle dependency resolution'
+    required: true
+  scala-version:
+    description: 'Scala binary version'
+    required: true
+  test-task:
+    description: 'Fully qualified Gradle test task'
+    required: true
 runs:
   using: "composite"
   steps:
+    - name: Install the selected Comet build
+      shell: bash
+      run: |
+        mkdir -p /root/.m2/repository
+        rm -rf /root/.m2/repository/org/apache/datafusion
+        tar -xf comet-install.tar -C /root/.m2/repository
+        rm comet-install.tar
+        test -d /root/.m2/repository/org/apache/datafusion
+
     - name: Clone Iceberg repo
       uses: actions/checkout@v6
       with:
@@ -38,6 +56,32 @@ runs:
         cd apache-iceberg
         git apply ../dev/diffs/iceberg/${{inputs.iceberg-version}}.diff
 
+    - name: Use the verified Gradle distribution and task graph
+      if: env.COMET_ICEBERG_SEED != ''
+      shell: bash
+      run: |
+        test "$COMET_ICEBERG_SEED" = '${{ inputs.iceberg-version }}'
+        cp /opt/iceberg-tools/gradle-wrapper.jar apache-iceberg/gradle/wrapper/
+        echo 'ICEBERG_OFFLINE=--offline' >> "$GITHUB_ENV"
+
+    # One writer per matrix, with a compact dependency-only cache. Never
+    # restore Gradle task outputs, init scripts or daemon state from a run.
+    - name: Restore Iceberg dependencies
+      if: env.COMET_PILOT == '1' && env.COMET_ICEBERG_SEED == ''
+      id: gradle
+      uses: actions/cache/restore@v6
+      with:
+        key: iceberg-gradle-linux-${{ inputs.iceberg-version }}-${{ inputs.spark-version }}-${{ inputs.scala-version }}-${{ hashFiles('dev/diffs/iceberg/*.diff', '.github/actions/maven-central-mirror/action.yaml', 'pom.xml', 'dev/ci/resolve-iceberg.gradle') }}
+        path: |
+          /root/.gradle/caches/modules-2
+          /root/.gradle/wrapper/dists
+          apache-iceberg/gradle/wrapper/gradle-wrapper.jar
+
+    - name: Record the cache key for the writer
+      if: env.COMET_PILOT == '1' && env.COMET_ICEBERG_SEED == '' && steps.gradle.outputs.cache-hit != 'true'
+      shell: bash
+      run: echo "ICEBERG_CACHE_KEY=${{ steps.gradle.outputs.cache-primary-key }}" >> "$GITHUB_ENV"
+
     # The Gradle wrapper downloads its distribution from services.gradle.org
     # the first time it runs, with no retry of its own, so a connection reset
     # or TLS failure there used to fail the test step before any test ran.
@@ -50,6 +94,7 @@ runs:
     # with ClassNotFoundException: GradleWrapperMain (#7713). Remove it after
     # a failed attempt so the next one downloads it again.
     - name: Install the Gradle distribution
+      if: env.COMET_ICEBERG_SEED == ''
       shell: bash
       run: |
         cd apache-iceberg
@@ -66,3 +111,19 @@ runs:
           echo "::warning::Gradle distribution download failed (attempt $attempt of 3); retrying in ${delay}s."
           sleep "$delay"
         done
+
+    - name: Resolve the selected Iceberg task graph before going offline
+      if: env.COMET_PILOT == '1' && env.COMET_ICEBERG_SEED == ''
+      shell: bash
+      env:
+        SPARK_VERSION: ${{ inputs.spark-version }}
+        SCALA_VERSION: ${{ inputs.scala-version }}
+        TASK: ${{ inputs.test-task }}
+      run: |
+        cd apache-iceberg
+        rm -rf /root/.m2/repository/org/apache/parquet
+        ENABLE_COMET=true ENABLE_COMET_ONHEAP=true COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT=1 \
+          ./gradlew --dry-run --init-script ../dev/ci/resolve-iceberg.gradle \
+            -DsparkVersions="$SPARK_VERSION" -DscalaVersion="$SCALA_VERSION" -DflinkVersions= -DkafkaVersions= \
+            "$TASK" -Pquick=true -x javadoc
+        echo 'ICEBERG_OFFLINE=--offline' >> "$GITHUB_ENV"

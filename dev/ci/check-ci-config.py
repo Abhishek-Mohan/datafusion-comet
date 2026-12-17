@@ -139,6 +139,11 @@ BUILD_JOBS = {
 MVN_JOBS = BUILD_JOBS | {"delta_gate", "pyarrow_udf"}
 
 ROUTING_CASES = [
+    ([".github/workflows/ci_images.yml"], BUILD_JOBS - {"build_macos", "build_macos_full"}),
+    (["dev/ci/pilot/seed.sh"], BUILD_JOBS),
+    (["dev/ci/purge-spark-maven.sh"], BUILD_JOBS - {"iceberg_1_9", "iceberg_1_10", "iceberg_1_11"}),
+    (["dev/ci/resolve-iceberg.gradle"], {"build_linux", "build_linux_full", "build_linux_all_profiles",
+                                        "build_macos", "build_macos_full", "iceberg_1_9", "iceberg_1_10", "iceberg_1_11"}),
     # The Maven wrapper and its config feed every job that runs ./mvnw: the
     # Linux/macOS builds, setup-spark-builder, the Iceberg `mvnw install`, the
     # Delta gate's effective-pom check and the PyArrow suite's `mvnw install`.
@@ -653,8 +658,7 @@ CHECKOUT_USES = re.compile(r"uses:\s*actions/checkout@")
 # file has to carry the guard.
 CACHE_REFRESH_WORKFLOW = WORKFLOWS / "pr_build_linux.yml"
 CACHE_REFRESH_JOBS = {
-    "lint": "gates build-native, and costs 40 seconds",
-    "build-native": "writes the cargo-ci cache (native/target, CI profile)",
+    "lint": "gates the TPC cache writers",
     "verify-benchmark-results-tpch": "writes the TPC-H SF=1 dataset and java-maven caches",
     "verify-benchmark-results-tpcds": "writes the TPC-DS SF=1 dataset and java-maven caches",
 }
@@ -677,7 +681,6 @@ CACHE_REFRESH_SCOPES = (
 # linux-test matrix needs run. See check_nightly_scope.
 NIGHTLY_JOBS = {
     "lint": "publishes the profile matrix that linux-test reads",
-    "build-native": "builds the native library the matrix loads",
     "linux-test": "the matrix itself",
 }
 NIGHTLY_GUARD = re.compile(r"^    if:.*inputs\.profiles\s*!=\s*'nightly'")
@@ -950,6 +953,37 @@ def check_event_policy():
 def check_compute():
     module = load_filters()
     failures = []
+    jobs = job_blocks(CI_WORKFLOW)
+    consumers = {
+        name: block for name, block in jobs.items()
+        if re.search(r'uses: \./\.github/workflows/(pr_build_linux|spark_sql_test_reusable|iceberg_spark_test_reusable)\.yml', block)
+    }
+    # A skipped prerequisite silently skips its entire reusable workflow.
+    selections = [module.compute(files, event) for event, files, _ in COMPUTE_CASES]
+    selections.extend({key: key in expected for key in module.POLICY} for _, expected in POLICY_CASES)
+    selections.extend({key: True} for key in module.POLICY)
+    for selected in selections:
+        context = {f'needs.changes.outputs.{k}': str(v).lower() for k, v in selected.items()}
+        context['needs.changes.outputs.linux_native'] = str(module.needs_linux_native(selected)).lower()
+        active = {name for name, block in consumers.items() if evaluate_condition(job_condition(block), context)}
+        if bool(active) != evaluate_condition(job_condition(jobs['linux_native']), context):
+            failures.append(f'native build and selected consumers {active} disagree for {selected}')
+        if evaluate_condition(job_condition(jobs['syntax']), context) != selected.get('build_linux_full', False):
+            failures.append(f'syntactic lint diverged from the full Linux tier: {selected}')
+    roles = {
+        'spark_3_5': 'legacy', 'spark_4_0': 'checks', 'spark_4_1': 'spark', 'spark_4_2': 'checks',
+        'iceberg_1_9': 'legacy', 'iceberg_1_10': 'legacy', 'iceberg_1_11': 'iceberg',
+    }
+    if set(consumers) != set(roles) | {'pr_build_linux'}:
+        failures.append('update the dependency image mapping for each Linux, Spark and Iceberg caller')
+    for name, block in consumers.items():
+        selector = ('images: ${{ needs.changes.outputs.images }}' if name == 'pr_build_linux'
+                    else 'pilot-image: ${{ fromJSON(needs.changes.outputs.images).' + roles.get(name, 'unknown'))
+        if 'needs: [changes, linux_native]' not in block or selector not in block:
+            failures.append(f'{name} must use the matching dependency image and depend on linux_native')
+    for job, role, version in [('spark_4_1', 'spark', '4.1.3'), ('iceberg_1_11', 'iceberg', '1.11.0')]:
+        if f"{role}-full: '{version}'" not in consumers.get(job, ''):
+            failures.append(f'update the pinned {role} dependency image and offline verifier for {job}')
     for event, files, expected in COMPUTE_CASES:
         actual = {job for job, flag in module.compute(files, event).items() if flag}
         if actual != expected:
@@ -1087,6 +1121,8 @@ def check_artifact_names():
         call_counts[called] = call_counts.get(called, 0) + 1
 
     failures = []
+    if artifact_names(CI_WORKFLOW)[0].count('native-lib-linux') != 1:
+        failures.append('ci.yml must publish exactly one native-lib-linux artifact')
     for path in sorted(WORKFLOWS.glob("*.y*ml")):
         uploads, downloads = artifact_names(path)
         if call_counts.get(path.name, 0) > 1:
@@ -1098,6 +1134,12 @@ def check_artifact_names():
                         f"(e.g. ${{{{ inputs.spark-full }}}}) so the parallel producers stay distinct"
                     )
         for name in downloads:
+            if name == 'native-lib-linux' and path.name in {
+                'pr_build_linux.yml', 'spark_sql_test_reusable.yml', 'iceberg_spark_test_reusable.yml',
+            }:
+                if name in uploads:
+                    failures.append(f'{path}: only ci.yml may produce {name}')
+                continue
             if name not in uploads:
                 failures.append(
                     f"{path}: artifact '{name}' is downloaded but never uploaded in the same "
@@ -1528,7 +1570,7 @@ def check_nightly_scope():
     commit: in the queue and the push run for the nightly, in the PR tier for
     a `run-all-spark-profiles` label run. The lints, the Rust tests, the
     Spark build and the TPC-H/TPC-DS runs would repeat a verdict, so every
-    job other than the three the matrix needs carries
+    job other than the two the matrix needs carries
     `if: ${{ inputs.profiles != 'nightly' }}`. Silent when broken, like the
     cache-refresh guard: the nightly just costs 100-odd runner-minutes more.
     """
@@ -1719,6 +1761,130 @@ def check_cache_save_scope():
 
     for failure in failures:
         print(f"cache save scope: {failure}")
+    return not failures
+
+
+TPC_WORKFLOW = WORKFLOWS / "pr_build_linux.yml"
+TPC_WORKFLOW_HASH = re.compile(
+    r"hashFiles\(\s*['\"]\.github/workflows/pr_build_linux\.yml['\"]\s*\)"
+)
+TPCDS_KIT_CHECKOUT = re.compile(
+    r"repository:[ \t]*databricks/tpcds-kit\n"
+    r"(?:[ \t]+[^\n]*\n)*?"
+    r"[ \t]+ref:[ \t]*([0-9a-f]{40})"
+)
+TPCH_CACHE_KEY = re.compile(
+    r"key:\s*tpch-sf.*-\$\{\{\s*hashFiles\("
+    r"'spark/src/test/scala/org/apache/spark/sql/GenTPCHData\.scala',\s*"
+    r"'spark/src/test/scala/org/apache/spark/sql/TPCH\.scala'\)\s*\}\}"
+)
+TPCDS_CACHE_KEY = re.compile(
+    r"key:\s*tpcds-sf.*-([0-9a-f]{12})-\$\{\{\s*hashFiles\('pom\.xml'\)\s*\}\}"
+)
+GIT_COMMIT = re.compile(r"\b[0-9a-f]{40}\b")
+GIT_CHECKOUT = re.compile(r"git checkout")
+
+
+def check_tpc_dataset_caches():
+    """The TPC datasets are keyed on a pinned generator, not on the workflow file.
+
+    Both dataset caches used `hashFiles('.github/workflows/pr_build_linux.yml')`
+    as their key, and PR #5973 left them exempt from the main-only save rule
+    because `./tpch` and `./tpcds-sf-<scale factor>` are not dependency trees. The workflow
+    file is one of the most edited files in the repository, so the key rotated
+    with every CI change, orphaning main's entry and regenerating a
+    multi-hundred-megabyte dataset -- and the dataset kept competing with the
+    ~4.1 GiB `Linux-cargo-debug` cache whose eviction costs a ~26 minute cold
+    build. Key them on the generator input and pin the generators themselves, so
+    a dataset is regenerated only when the generator or its arguments change.
+    """
+    failures = []
+    text = TPC_WORKFLOW.read_text(encoding="utf-8")
+    workflow_hash = TPC_WORKFLOW_HASH.search(text)
+    if workflow_hash:
+        failures.append(
+            f"{TPC_WORKFLOW}: `{workflow_hash.group(0)}` keys a TPC dataset on "
+            f"this workflow file, so every CI edit rotates the cache key and "
+            f"regenerates the SF=1 dataset. Key it on the pinned generator"
+        )
+    if not TPCH_CACHE_KEY.search(text):
+        failures.append(
+            f"{TPC_WORKFLOW}: the TPC-H dataset cache key is not keyed on "
+            f"`GenTPCHData.scala` and `TPCH.scala`, so a generator change would not rotate it"
+        )
+    kit = TPCDS_KIT_CHECKOUT.search(text)
+    if not kit:
+        failures.append(
+            f"{TPC_WORKFLOW}: the `databricks/tpcds-kit` checkout has no pinned "
+            f"`ref:`, so the TPC-DS dataset can change without the key rotating"
+        )
+    else:
+        key = TPCDS_CACHE_KEY.search(text)
+        if not key or key.group(1) != kit.group(1)[:12]:
+            failures.append(
+                f"{TPC_WORKFLOW}: the TPC-DS dataset cache key does not embed the "
+                f"`tpcds-kit` revision `{kit.group(1)[:12]}` and the root `pom.xml` "
+                f"hash, so a native or Spark generator bump would not rotate it"
+            )
+    for line_no, uses, step in _cache_steps(text.splitlines()):
+        if not CACHE_RW_USES.match(uses):
+            continue
+        body = "\n".join(step)
+        if "tpch" not in body and "tpcds" not in body:
+            continue
+        failures.append(
+            f"{TPC_WORKFLOW}:{line_no}: a TPC dataset cache uses "
+            f"`actions/cache@vN`, whose save runs in an implicit post step that "
+            f"no `if:` can reach. Split it into `actions/cache/restore` plus a "
+            f"main-only `actions/cache/save`"
+        )
+    for dataset in ("tpch", "tpcds"):
+        job = f"verify-benchmark-results-{dataset}"
+        block = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [A-Za-z0-9_-]+:|\Z)", text)
+        if not block:
+            failures.append(f"{TPC_WORKFLOW}: missing dataset job `{job}`")
+            continue
+        body = block.group(1)
+        for option, variable in (
+            ("scaleFactor", "TPC_SCALE_FACTOR"),
+            ("numPartitions", "TPC_NUM_PARTITIONS"),
+        ):
+            if not re.search(rf"(?m)^      {variable}: [1-9][0-9]*$", body):
+                failures.append(f"{job}: define positive `{variable}` in job env")
+            if re.findall(rf"--{option}\s+([^\s\"]+)", body) != [f"${variable}"]:
+                failures.append(f"{job}: generator `--{option}` must use `${variable}`")
+        keys = re.findall(rf"(?m)^          key: ({dataset}-.*)$", body)
+        prefix = f"{dataset}-sf${{{{ env.TPC_SCALE_FACTOR }}}}-p${{{{ env.TPC_NUM_PARTITIONS }}}}-"
+        if len(keys) != 2 or keys[0] != keys[1] or not keys[0].startswith(prefix):
+            failures.append(
+                f"{job}: restore/save keys must match and include actual "
+                f"scale factor and partition count"
+            )
+        restore = re.search(
+            r"(?ms)^      - name: Restore TPC-[A-Z-]+ data\n(.*?)(?=^      - |\Z)", body
+        )
+        if restore and re.search(r"(?m)^          restore-keys:", restore.group(1)):
+            failures.append(
+                f"{job}: dataset restore must not fall back to different generation inputs"
+            )
+        for _, uses, step in _cache_steps(body.splitlines()):
+            step_body = "\n".join(step)
+            if CACHE_SAVE_USES.match(uses) and f"key: {dataset}-" in step_body:
+                if not CACHE_MAIN_GUARD.search(step_body):
+                    failures.append(f"{job}: dataset saves must be main-only")
+    generator = Path("spark/src/test/scala/org/apache/spark/sql/GenTPCHData.scala")
+    generator_text = generator.read_text(encoding="utf-8")
+    recipe = Path('dev/ci/pilot/tools.Dockerfile').read_text(encoding='utf-8')
+    for revision in GIT_COMMIT.findall(generator_text) + ([kit.group(1)] if kit else []):
+        if revision not in recipe:
+            failures.append(f'dependency image uses a different TPC generator than {revision}')
+    if not (GIT_COMMIT.search(generator_text) and GIT_CHECKOUT.search(generator_text)):
+        failures.append(
+            f"{generator}: the tpch-dbgen checkout is not pinned to a commit, so "
+            f"the TPC-H dataset can change without the cache key rotating"
+        )
+    for failure in failures:
+        print(f"tpc dataset cache: {failure}")
     return not failures
 
 
@@ -1919,6 +2085,9 @@ def evaluate_condition(text, context):
     cannot be checked than to pass it."""
     expression = " ".join(text.split())
     expression = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", expression)
+    # The fork entry point also runs after a skipped or failed optional seed.
+    # These routing cases model an active run, not a superseded push.
+    expression = expression.replace('!cancelled()', 'True')
     expression = CONTEXT_PROPERTY.sub(lambda m: f"_v('{m.group(0)}')", expression)
     expression = expression.replace("&&", " and ").replace("||", " or ")
     tree = ast.parse(expression, mode="eval")
@@ -2135,6 +2304,7 @@ if __name__ == "__main__":
     ok = check_nightly_scope() and ok
     ok = check_nightly_base_fallback() and ok
     ok = check_cache_save_scope() and ok
+    ok = check_tpc_dataset_caches() and ok
     ok = check_local_ci_config() and ok
     if not ok:
         sys.exit(1)

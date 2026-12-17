@@ -52,6 +52,7 @@ runs:
         dists="${MAVEN_USER_HOME:-$HOME/.m2}/wrapper/dists"
         echo "Maven distributions live under $dists"
         echo "path=$dists" >> "$GITHUB_OUTPUT"
+        echo "seeded=${COMET_PILOT:-0}" >> "$GITHUB_OUTPUT"
 
     # Maven itself is stored outside the dependency repository. Keep its cache
     # independent of pom.xml changes.
@@ -60,7 +61,7 @@ runs:
       # Temporarily disabled on macOS to work around
       # https://github.com/actions/runner-images/issues/13341; macOS still
       # gets the retry below, just not the cache.
-      if: ${{ runner.os != 'macOS' }}
+      if: ${{ runner.os != 'macOS' && steps.maven-dists.outputs.seeded != '1' }}
       uses: actions/cache/restore@v5
       with:
         path: ${{ steps.maven-dists.outputs.path }}
@@ -86,7 +87,7 @@ runs:
 
     # Save a successful bootstrap even when the rest of the job fails.
     - name: Save Maven distribution
-      if: ${{ runner.os != 'macOS' && steps.maven-distribution.outputs.cache-hit != 'true' }}
+      if: ${{ runner.os != 'macOS' && steps.maven-dists.outputs.seeded != '1' && steps.maven-distribution.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@v5
       with:
         path: ${{ steps.maven-dists.outputs.path }}

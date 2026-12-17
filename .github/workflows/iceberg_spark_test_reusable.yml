@@ -24,6 +24,9 @@ name: Iceberg Spark SQL Tests (reusable)
 on:
   workflow_call:
     inputs:
+      pilot-image:
+        type: string
+        default: ''
       iceberg-short:
         description: 'Iceberg minor version, e.g. 1.10'
         required: true
@@ -59,77 +62,67 @@ env:
   RUSTFLAGS: "-Clink-arg=-fuse-ld=bfd"
 
 jobs:
-  # Build native library once and share with all test jobs
-  build-native:
-    name: Build Native Library
+  shards:
+    name: Prepare Iceberg test inputs
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
+    container:
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     outputs:
       shard-matrix: ${{ steps.shards.outputs.matrix }}
       shard-count: ${{ steps.shards.outputs.count }}
-    container:
-      image: amd64/rust
     steps:
       - uses: actions/checkout@v7
-
-      - name: Setup Rust & Java toolchain
-        uses: ./.github/actions/setup-builder
-        with:
-          rust-version: ${{ env.RUST_VERSION }}
-          jdk-version: 17
 
       - name: Define Iceberg test shards
         id: shards
         run: python3 dev/ci/check-iceberg-shards.py --github-output "$GITHUB_OUTPUT"
 
-      - name: Restore Cargo cache
-        id: cargo-cache
+      - name: Setup builder
+        uses: ./.github/actions/setup-builder
+        with:
+          rust-version: ${{ env.RUST_VERSION }}
+          jdk-version: ${{ inputs.java }}
+      - name: Download native library
+        uses: ./.github/actions/download-artifact-retry
+        with:
+          name: native-lib-linux
+          path: native/target/release/
+      - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         uses: actions/cache/restore@v6
         with:
           path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            native/target
-          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
-
-      - name: Build native library
-        # Use CI profile for faster builds (no LTO) and to share cache with pr_build_linux.yml.
+            ~/.m2/repository
+            /root/.m2/repository
+          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml', '.github/actions/maven-central-mirror/action.yaml', 'dev/ci/resolve-test-providers.sh') }}
+          restore-keys: |
+            ${{ runner.os }}-java-maven-
+            ${{ runner.os }}-spark-sql-
+      - name: Build this checkout for the selected Scala and Spark versions
         run: |
-          cd native && cargo build --profile ci
-        env:
-          RUSTFLAGS: "-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd"
-
-      - name: Save Cargo cache
-        uses: actions/cache/save@v6
-        if: github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            native/target
-          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
-
-      - name: Upload native library
+          # A main-branch cache may include an older reactor install.
+          rm -rf /root/.m2/repository/org/apache/datafusion
+          dev/ci/mvn-retry.sh ./mvnw -B install -Prelease -DskipTests -Pspark-${{ inputs.spark-short }} -Pscala-${{ inputs.scala }}
+          tar -cf comet-install.tar -C /root/.m2/repository org/apache/datafusion
+      - name: Share the current run's Comet install
         uses: ./.github/actions/upload-artifact-retry
         with:
-          # Version-qualified: ci.yml calls this workflow once per Iceberg
-          # version inside a single run, and artifact names are scoped to the
-          # run, not to the calling workflow. See "Artifact names must be
-          # unique per producer" in .github/workflows/README.md.
-          name: native-lib-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-jdk${{ inputs.java }}
-          path: native/target/ci/libcomet.so
-          retention-days: 1
+          name: comet-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-scala-${{ inputs.scala }}-jdk${{ inputs.java }}
+          path: comet-install.tar
+          retention-days: 3
+          compression-level: 0
 
   iceberg-spark:
-    needs: build-native
+    needs: shards
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.build-native.outputs.shard-matrix) }}
+      matrix: ${{ fromJSON(needs.shards.outputs.shard-matrix) }}
     name: iceberg-spark/iceberg-${{ inputs.iceberg-full }}/spark-${{ inputs.spark-full }}/scala-${{ inputs.scala }}/java-${{ inputs.java }}/shard-${{ matrix.shard }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     env:
       SPARK_LOCAL_IP: localhost
     steps:
@@ -139,31 +132,31 @@ jobs:
         with:
           rust-version: ${{ env.RUST_VERSION }}
           jdk-version: ${{ inputs.java }}
-      - name: Download native library
+      - name: Download this run's Comet install
         uses: ./.github/actions/download-artifact-retry
         with:
-          name: native-lib-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-jdk${{ inputs.java }}
-          path: native/target/release/
+          name: comet-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-scala-${{ inputs.scala }}-jdk${{ inputs.java }}
       # Restore only: main saves these entries. `spark-sql-` (setup-spark-builder)
       # is the fallback when `java-maven-` has been evicted. See "Large caches
       # are written on main only" in README.md.
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml', '.github/actions/maven-central-mirror/action.yaml', 'dev/ci/resolve-test-providers.sh') }}
           restore-keys: |
             ${{ runner.os }}-java-maven-
             ${{ runner.os }}-spark-sql-
-      - name: Build Comet
-        run: |
-          ./mvnw install -Prelease -DskipTests -Pspark-${{ inputs.spark-short }} -Pscala-${{ inputs.scala }}
       - name: Setup Iceberg
         uses: ./.github/actions/setup-iceberg-builder
         with:
           iceberg-version: ${{ inputs.iceberg-full }}
+          spark-version: ${{ inputs.spark-short }}
+          scala-version: ${{ inputs.scala }}
+          test-task: ':iceberg-spark:iceberg-spark-${{ inputs.spark-short }}_${{ inputs.scala }}:test'
       - name: Run Iceberg Spark tests
         run: |
           cd apache-iceberg
@@ -171,12 +164,21 @@ jobs:
           # COMET_ICEBERG_WRITE_REPORT_DIR records which writer ran each Iceberg
           # write; see dev/ci/summarize-iceberg-writes.py.
           ENABLE_COMET=true ENABLE_COMET_ONHEAP=true COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT=1 COMET_ICEBERG_WRITE_REPORT_DIR="$PWD/build/comet-iceberg-writes" \
-            ./gradlew -DsparkVersions=${{ inputs.spark-short }} -DscalaVersion=${{ inputs.scala }} -DflinkVersions= -DkafkaVersions= \
+            ./gradlew ${ICEBERG_OFFLINE:-} -DsparkVersions=${{ inputs.spark-short }} -DscalaVersion=${{ inputs.scala }} -DflinkVersions= -DkafkaVersions= \
             :iceberg-spark:iceberg-spark-${{ inputs.spark-short }}_${{ inputs.scala }}:test \
             --init-script ../dev/ci/iceberg-test-shards.gradle \
             -PcometShardTask=:iceberg-spark:iceberg-spark-${{ inputs.spark-short }}_${{ inputs.scala }}:test \
-            -PcometShardIndex=${{ matrix.shard }} -PcometShardCount=${{ needs.build-native.outputs.shard-count }} \
+            -PcometShardIndex=${{ matrix.shard }} -PcometShardCount=${{ needs.shards.outputs.shard-count }} \
             -Pquick=true -x javadoc
+      - name: Save resolved Iceberg dependencies from shard one
+        if: matrix.shard == 1 && env.ICEBERG_CACHE_KEY != ''
+        uses: actions/cache/save@v6
+        with:
+          key: ${{ env.ICEBERG_CACHE_KEY }}
+          path: |
+            /root/.gradle/caches/modules-2
+            /root/.gradle/wrapper/dists
+            apache-iceberg/gradle/wrapper/gradle-wrapper.jar
       - name: Summarize Iceberg writes
         if: ${{ !cancelled() }}
         run: |
@@ -221,12 +223,12 @@ jobs:
             iceberg-shard-reports
 
   iceberg-spark-extensions:
-    needs: build-native
+    needs: shards
     name: iceberg-spark-extensions/iceberg-${{ inputs.iceberg-full }}/spark-${{ inputs.spark-full }}/scala-${{ inputs.scala }}/java-${{ inputs.java }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     env:
       SPARK_LOCAL_IP: localhost
     steps:
@@ -236,37 +238,37 @@ jobs:
         with:
           rust-version: ${{ env.RUST_VERSION }}
           jdk-version: ${{ inputs.java }}
-      - name: Download native library
+      - name: Download this run's Comet install
         uses: ./.github/actions/download-artifact-retry
         with:
-          name: native-lib-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-jdk${{ inputs.java }}
-          path: native/target/release/
+          name: comet-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-scala-${{ inputs.scala }}-jdk${{ inputs.java }}
       # Restore only: main saves these entries. `spark-sql-` (setup-spark-builder)
       # is the fallback when `java-maven-` has been evicted. See "Large caches
       # are written on main only" in README.md.
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml', '.github/actions/maven-central-mirror/action.yaml', 'dev/ci/resolve-test-providers.sh') }}
           restore-keys: |
             ${{ runner.os }}-java-maven-
             ${{ runner.os }}-spark-sql-
-      - name: Build Comet
-        run: |
-          ./mvnw install -Prelease -DskipTests -Pspark-${{ inputs.spark-short }} -Pscala-${{ inputs.scala }}
       - name: Setup Iceberg
         uses: ./.github/actions/setup-iceberg-builder
         with:
           iceberg-version: ${{ inputs.iceberg-full }}
+          spark-version: ${{ inputs.spark-short }}
+          scala-version: ${{ inputs.scala }}
+          test-task: ':iceberg-spark:iceberg-spark-extensions-${{ inputs.spark-short }}_${{ inputs.scala }}:test'
       - name: Run Iceberg Spark extensions tests
         run: |
           cd apache-iceberg
           rm -rf /root/.m2/repository/org/apache/parquet # somehow parquet cache requires cleanups
           ENABLE_COMET=true ENABLE_COMET_ONHEAP=true COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT=1 COMET_ICEBERG_WRITE_REPORT_DIR="$PWD/build/comet-iceberg-writes" \
-            ./gradlew -DsparkVersions=${{ inputs.spark-short }} -DscalaVersion=${{ inputs.scala }} -DflinkVersions= -DkafkaVersions= \
+            ./gradlew ${ICEBERG_OFFLINE:-} -DsparkVersions=${{ inputs.spark-short }} -DscalaVersion=${{ inputs.scala }} -DflinkVersions= -DkafkaVersions= \
             :iceberg-spark:iceberg-spark-extensions-${{ inputs.spark-short }}_${{ inputs.scala }}:test \
             -Pquick=true -x javadoc
       - name: Summarize Iceberg writes
@@ -284,12 +286,12 @@ jobs:
           retention-days: 7
 
   iceberg-spark-runtime:
-    needs: build-native
+    needs: shards
     name: iceberg-spark-runtime/iceberg-${{ inputs.iceberg-full }}/spark-${{ inputs.spark-full }}/scala-${{ inputs.scala }}/java-${{ inputs.java }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     container:
-      image: amd64/rust
+      image: ${{ inputs.pilot-image || 'amd64/rust' }}
     env:
       SPARK_LOCAL_IP: localhost
     steps:
@@ -299,37 +301,37 @@ jobs:
         with:
           rust-version: ${{ env.RUST_VERSION }}
           jdk-version: ${{ inputs.java }}
-      - name: Download native library
+      - name: Download this run's Comet install
         uses: ./.github/actions/download-artifact-retry
         with:
-          name: native-lib-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-jdk${{ inputs.java }}
-          path: native/target/release/
+          name: comet-iceberg-${{ inputs.iceberg-full }}-spark-${{ inputs.spark-full }}-scala-${{ inputs.scala }}-jdk${{ inputs.java }}
       # Restore only: main saves these entries. `spark-sql-` (setup-spark-builder)
       # is the fallback when `java-maven-` has been evicted. See "Large caches
       # are written on main only" in README.md.
       - name: Restore Maven dependencies
+        if: inputs.pilot-image == ''
         uses: actions/cache/restore@v6
         with:
           path: |
             ~/.m2/repository
             /root/.m2/repository
-          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml') }}
+          key: ${{ runner.os }}-java-maven-${{ hashFiles('**/pom.xml', '.github/actions/maven-central-mirror/action.yaml', 'dev/ci/resolve-test-providers.sh') }}
           restore-keys: |
             ${{ runner.os }}-java-maven-
             ${{ runner.os }}-spark-sql-
-      - name: Build Comet
-        run: |
-          ./mvnw install -Prelease -DskipTests -Pspark-${{ inputs.spark-short }} -Pscala-${{ inputs.scala }}
       - name: Setup Iceberg
         uses: ./.github/actions/setup-iceberg-builder
         with:
           iceberg-version: ${{ inputs.iceberg-full }}
+          spark-version: ${{ inputs.spark-short }}
+          scala-version: ${{ inputs.scala }}
+          test-task: ':iceberg-spark:iceberg-spark-runtime-${{ inputs.spark-short }}_${{ inputs.scala }}:integrationTest'
       - name: Verify test sharding preserves discovery
         run: python3 dev/ci/check-iceberg-shards.py --gradle "$PWD/apache-iceberg/gradlew"
       - name: Run Iceberg Spark runtime tests
         run: |
           cd apache-iceberg
           rm -rf /root/.m2/repository/org/apache/parquet # somehow parquet cache requires cleanups
-          ENABLE_COMET=true ENABLE_COMET_ONHEAP=true COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT=1 ./gradlew -DsparkVersions=${{ inputs.spark-short }} -DscalaVersion=${{ inputs.scala }} -DflinkVersions= -DkafkaVersions= \
+          ENABLE_COMET=true ENABLE_COMET_ONHEAP=true COMET_ICEBERG_DATA_FILE_CONCURRENCY_LIMIT=1 ./gradlew ${ICEBERG_OFFLINE:-} -DsparkVersions=${{ inputs.spark-short }} -DscalaVersion=${{ inputs.scala }} -DflinkVersions= -DkafkaVersions= \
             :iceberg-spark:iceberg-spark-runtime-${{ inputs.spark-short }}_${{ inputs.scala }}:integrationTest \
             -Pquick=true -x javadoc

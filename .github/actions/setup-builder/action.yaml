@@ -30,13 +30,28 @@ runs:
   using: "composite"
   steps:
     - name: Install Build Dependencies
+      id: builder
       shell: bash
+      env:
+        JDK: ${{ inputs.jdk-version }}
       run: |
-        apt-get update
-        apt-get install -y protobuf-compiler
-        apt-get install -y clang
+        set -eu
+        if [[ ${COMET_PILOT:-} == 1 ]]; then
+          test -x "/opt/jdk$JDK/bin/java"
+          echo "JAVA_HOME=/opt/jdk$JDK" >> "$GITHUB_ENV"
+          echo 'COMET_PILOT=1' >> "$GITHUB_ENV"
+          echo "COMET_SPARK_SEED=${COMET_SPARK_SEED:-}" >> "$GITHUB_ENV"
+          echo "COMET_ICEBERG_SEED=${COMET_ICEBERG_SEED:-}" >> "$GITHUB_ENV"
+          echo "/opt/jdk$JDK/bin" >> "$GITHUB_PATH"
+          echo 'seeded=true' >> "$GITHUB_OUTPUT"
+          echo 'Using the verified toolchain and dependency image' >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        apt-get -o Acquire::Retries=3 update
+        apt-get -o Acquire::Retries=3 install -y protobuf-compiler clang
 
     - name: Install JDK ${{inputs.jdk-version}}
+      if: steps.builder.outputs.seeded != 'true'
       uses: actions/setup-java@v4
       with:
         # distribution is chosen to be zulu as it still offers JDK 8 with Silicon support, which
@@ -49,6 +64,7 @@ runs:
       run: echo "JAVA_HOME=$(echo ${JAVA_HOME})" >> $GITHUB_ENV
 
     - name: Setup Rust toolchain
+      if: steps.builder.outputs.seeded != 'true'
       shell: bash
       # rustfmt is needed for the substrait build script
       run: |

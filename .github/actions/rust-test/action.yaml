@@ -26,12 +26,22 @@ runs:
     - name: Set up embedded Python for native UDF tests
       shell: bash
       run: |
-        apt-get update
-        apt-get install -y --no-install-recommends python3 python3-dev python3-venv
-        python3 -m venv /tmp/comet-rust-python
-        /tmp/comet-rust-python/bin/pip install "pyarrow>=14" cloudpickle
-        echo "PYO3_PYTHON=/tmp/comet-rust-python/bin/python" >> "$GITHUB_ENV"
-        echo "PYTHONPATH=$(/tmp/comet-rust-python/bin/python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" >> "$GITHUB_ENV"
+        if [[ ${COMET_PILOT:-} == 1 ]]; then
+          python=/opt/comet-python/bin/python
+        else
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y --no-install-recommends python3 python3-dev python3-venv
+          python3 -m venv /tmp/comet-rust-python
+          python=/tmp/comet-rust-python/bin/python
+          "$python" -m pip install 'pyarrow>=14' cloudpickle
+          cargo install cargo-machete --version 0.7.0
+          cargo install cargo-nextest --locked
+          (cd native && cargo fetch --locked --target x86_64-unknown-linux-gnu)
+        fi
+        "$python" -c 'import pyarrow, cloudpickle'
+        echo "PYO3_PYTHON=$python" >> "$GITHUB_ENV"
+        echo "PYTHONPATH=$($python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')" >> "$GITHUB_ENV"
+        echo 'CARGO_NET_OFFLINE=true' >> "$GITHUB_ENV"
 
     - name: Check Cargo clippy
       shell: bash
@@ -55,13 +65,14 @@ runs:
       shell: bash
       run: |
         cd native
-        cargo install cargo-machete --version 0.7.0 && cargo machete
+        cargo machete
 
     # Borrows the Maven repository the TPC-H/TPC-DS jobs keep warm on main, a
     # superset of what `common` needs. This job no longer runs on push to main
     # (see linux-test-rust in ../../workflows/pr_build_linux.yml), so an entry
     # of its own would never be refreshed.
     - name: Restore Maven dependencies
+      if: env.COMET_PILOT != '1'
       uses: actions/cache/restore@v4
       with:
         path: |
@@ -75,12 +86,7 @@ runs:
       shell: bash
       run: |
         cd common
-        ../mvnw -B clean compile -DskipTests
-
-    - name: Install nextest
-      shell: bash
-      run: |
-        cargo install cargo-nextest --locked
+        ../dev/ci/mvn-retry.sh ../mvnw -B clean compile -DskipTests
 
     - name: Build test UDF library (pre-requisite for native UDF tests)
       shell: bash

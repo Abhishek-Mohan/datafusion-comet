@@ -421,6 +421,14 @@ FILTERS = {
     "delta_4_0": [],
     "delta_4_1": [],
 }
+for name, patterns in FILTERS.items():
+    if name == 'build_linux' or name.startswith(('spark_', 'iceberg_')):
+        patterns.extend(['.github/workflows/ci_images.yml', 'dev/ci/pilot/**'])
+    if name.startswith('iceberg_'):
+        patterns.append('dev/ci/resolve-iceberg.gradle')
+    if name.startswith('spark_'):
+        patterns.append('dev/ci/purge-spark-maven.sh')
+
 FILTERS["spark_4_1_hive"] = FILTERS["spark_4_1"]
 FILTERS["build_linux_full"] = FILTERS["build_linux"]
 FILTERS["build_macos_full"] = FILTERS["build_macos"]
@@ -698,6 +706,14 @@ def compute(files, event):
     }
 
 
+def needs_linux_native(selected):
+    # A build dependency, not another tier: select after all filters, including
+    # label-only Hive, release branches and the fork-main cache refresh.
+    return any(enabled and (name in ('build_linux', 'build_linux_all_profiles')
+                            or name.startswith(('spark_', 'iceberg_')))
+               for name, enabled in selected.items())
+
+
 def event_from_env():
     labels = os.environ.get("PR_LABELS", "")
     return {
@@ -756,10 +772,11 @@ if __name__ == "__main__":
     # workflow_dispatch has no meaningful base to diff against, so the caller
     # passes an empty list and every path filter is treated as matched.
     if event["name"] == "workflow_dispatch":
-        for name in FILTERS:
-            print(f"{name}=true")
-        sys.exit(0)
-    files_path = Path(sys.argv[1])
-    files = [line.strip() for line in files_path.read_text().splitlines() if line.strip()]
-    for name, flag in compute(files, event).items():
+        selected = dict.fromkeys(FILTERS, True)
+    else:
+        files_path = Path(sys.argv[1])
+        files = [line.strip() for line in files_path.read_text().splitlines() if line.strip()]
+        selected = compute(files, event)
+    selected['linux_native'] = needs_linux_native(selected)
+    for name, flag in selected.items():
         print(f"{name}={'true' if flag else 'false'}")

@@ -1,0 +1,61 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+name: Publish Linux dependency images
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+    outputs:
+      image:
+        value: ${{ jobs.seed.outputs.image }}
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: Build and verify dependency images
+    if: >-
+      (github.repository == 'apache/datafusion-comet' && github.ref == 'refs/heads/main'
+       && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+       && vars.COMET_PUBLISH_CI_IMAGE == 'true') ||
+      (github.event_name == 'push' && github.repository == 'Abhishek-Mohan/datafusion-comet'
+       && github.ref == 'refs/heads/investigate/comet-fork-ci-reliability')
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 210
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    env:
+      REPOSITORY: ${{ github.repository == 'apache/datafusion-comet' && 'ghcr.io/apache/datafusion-comet/ci-deps' || 'ghcr.io/abhishek-mohan/comet-ci-pilot' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Authenticate to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Use Maven Central mirror
+        uses: ./.github/actions/maven-central-mirror
+      - name: Select, verify and publish only missing image families
+        id: publish
+        run: bash dev/ci/pilot/publish.sh

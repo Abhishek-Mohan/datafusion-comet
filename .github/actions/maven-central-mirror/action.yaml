@@ -53,7 +53,11 @@ runs:
           </mirrors>
         </settings>
         EOF
-        echo "MAVEN_ARGS=-gs $settings" >> "$GITHUB_ENV"
+        if [[ ${COMET_PILOT:-} == 1 ]]; then
+          echo "MAVEN_ARGS=-o -gs $settings" >> "$GITHUB_ENV"
+        else
+          echo "MAVEN_ARGS=-gs $settings" >> "$GITHUB_ENV"
+        fi
 
         # Spark's build/sbt downloads the launcher jar from here.
         echo "DEFAULT_ARTIFACT_REPOSITORY=$mirror/" >> "$GITHUB_ENV"

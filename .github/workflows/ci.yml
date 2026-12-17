@@ -104,6 +104,10 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_call:
+    inputs:
+      pilot-image:
+        type: string
+        default: ''
   merge_group:
   push:
     branches:
@@ -122,6 +126,7 @@ on:
 # raises it to `contents: write` on itself.
 permissions:
   contents: read
+  packages: read
 
 jobs:
   # ---------------------------------------------------------------------------
@@ -160,7 +165,7 @@ jobs:
       (github.event_name != 'schedule' || github.repository == 'apache/datafusion-comet')
       && (github.event_name != 'push' || github.repository == 'apache/datafusion-comet'
           || github.workflow == 'Comet CI (fork run)')
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -171,7 +176,15 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Cache the Apache RAT tool
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/apache-rat
+          key: apache-rat-${{ hashFiles('dev/release/run-rat.sh') }}
+
       - name: Apache RAT license check
+        env:
+          RAT_CACHE_DIR: ${{ runner.temp }}/apache-rat
         run: ./dev/release/check-rat.sh HEAD
 
       - name: Test JAR contents checker
@@ -182,38 +195,55 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Install prettier
-        run: npm install -g prettier
+      - name: Restore preflight tools
+        uses: actions/cache@v6
+        with:
+          key: linux-x64-prettier-3.10.3-actionlint-1.7.12
+          path: ${{ runner.temp }}/checks
+
+      - name: Prepare Prettier and actionlint
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/checks"
+          cd "$RUNNER_TEMP/checks"
+          if [ ! -f prettier.tgz ]; then
+            curl -fsSL --retry 3 --max-time 45 https://registry.npmjs.org/prettier/-/prettier-3.10.3.tgz -o prettier.tgz
+          fi
+          if [ ! -f actionlint.tar.gz ]; then
+            curl -fsSL --retry 3 --max-time 45 -o actionlint.tar.gz \
+              https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+          fi
+          test "$(openssl dgst -sha512 -binary prettier.tgz | openssl base64 -A)" = 'BTnIlluKDaNehpeqxmLdnGWzqQymkp9A7bk0oPcKBeXaTGreVa0Kc/Wmu/T1baKNCbxvDPBVCaRP4ZGCfL16QA=='
+          echo '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  actionlint.tar.gz' | sha256sum -c -
+          tar -xzf prettier.tgz -C "$RUNNER_TEMP"
+          tar -xzf actionlint.tar.gz -C "$RUNNER_TEMP" actionlint
 
       - name: Check markdown formatting
-        run: prettier --check "**/*.md"
+        run: node "$RUNNER_TEMP/package/bin/prettier.cjs" --check "**/*.md"
 
       # The site draws its ```mermaid fences with mmdc at build time, and
       # sphinxcontrib-mermaid turns any render failure into a warning and a
       # dropped diagram, so the deploy stays green and the page publishes with
       # a hole in it (issue #6062). The docs job runs only on push to main, so
       # rendering the fences here is the only chance to catch that before it
-      # publishes. Kept identical to the same pair of steps in docs.yaml.
+      # publishes. The full runner already has the browser's system libraries.
+      - name: Restore diagram tools
+        id: diagrams
+        uses: actions/cache@v6
+        with:
+          key: mermaid-ubuntu24-node24-${{ hashFiles('dev/ci/check-mermaid.py') }}
+          path: |
+            ${{ runner.temp }}/mermaid
+            ~/.cache/puppeteer
       - name: Install mermaid-cli
+        if: steps.diagrams.outputs.cache-hit != 'true'
         run: |
           set -eux
-          # ubuntu-slim carries none of Chrome's shared libraries, so the browser downloads
-          # fine and then dies with `libatk-1.0.so.0: cannot open shared object file`. These
-          # are what chrome-headless-shell actually links against; libgtk-3 pulls in most of
-          # the rest (atk, cairo, pango, gdk-pixbuf) as dependencies.
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends \
-            libgtk-3-0t64 libnss3 libasound2t64 libgbm1 libatk-bridge2.0-0t64 \
-            libcups2t64 libxkbcommon0 libxdamage1 libxcomposite1 libxrandr2 libxfixes3
-          npm install --prefix "$RUNNER_TEMP/mermaid" "$(python3 dev/ci/check-mermaid.py --cli-spec)"
-          # puppeteer's postinstall fetches the browser mmdc drives, but it catches its own
-          # download failures and exits 0, so a flaky fetch leaves a green install step and an
-          # mmdc that cannot launch. Fetch it again here, where a failure fails the job.
+          PUPPETEER_SKIP_DOWNLOAD=true npm install --no-audit --no-fund --prefix "$RUNNER_TEMP/mermaid" "$(python3 dev/ci/check-mermaid.py --cli-spec)"
           npm --prefix "$RUNNER_TEMP/mermaid" exec -- puppeteer browsers install chrome-headless-shell
-          echo "$RUNNER_TEMP/mermaid/node_modules/.bin" >> "$GITHUB_PATH"
 
       - name: Check mermaid diagrams render
-        run: python3 dev/ci/check-mermaid.py
+        run: PATH="$RUNNER_TEMP/mermaid/node_modules/.bin:$PATH" python3 dev/ci/check-mermaid.py
 
       - name: Check missing suites
         run: python3 dev/ci/check-suites.py
@@ -242,6 +272,9 @@ jobs:
       - name: Check CI config invariants
         run: python3 dev/ci/check-ci-config.py
 
+      - name: Test dependency image selection
+        run: python3 dev/ci/test-pilot-images.py
+
       - name: Check docs site copy
         run: |
           if ! command -v rsync; then
@@ -253,28 +286,8 @@ jobs:
       - name: Check docs permission boundary
         run: python3 dev/ci/test-docs-permissions.py
 
-      - name: Install actionlint
-        # Pure network, and preflight gates every other job, so a single reset
-        # connection here would fail the whole run. Download to a file rather
-        # than pipe into bash so a failed download cannot run a partial script.
-        run: |
-          for attempt in 1 2 3; do
-            if curl -sSfL --retry 3 --retry-all-errors -o download-actionlint.bash \
-                 https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash \
-               && bash download-actionlint.bash; then
-              break
-            fi
-            if [ "$attempt" = 3 ]; then
-              echo "::error::actionlint download failed after 3 attempts."
-              exit 1
-            fi
-            echo "::warning::actionlint download failed (attempt $attempt of 3); retrying in $((attempt * 10))s."
-            sleep $((attempt * 10))
-          done
-          echo "$PWD" >> "$GITHUB_PATH"
-
       - name: Lint GitHub Actions workflows
-        run: actionlint -color --shellcheck=off
+        run: '"$RUNNER_TEMP/actionlint" -color --shellcheck=off'
 
   # ---------------------------------------------------------------------------
   # changes: compute which long jobs need to run for this event. Replaces the
@@ -295,6 +308,8 @@ jobs:
       actions: read
       contents: read
     outputs:
+      linux_native: ${{ steps.compute.outputs.linux_native }}
+      images: ${{ steps.image.outputs.images }}
       build_linux:  ${{ steps.compute.outputs.build_linux }}
       build_linux_full: ${{ steps.compute.outputs.build_linux_full }}
       build_linux_all_profiles: ${{ steps.compute.outputs.build_linux_all_profiles }}
@@ -397,6 +412,99 @@ jobs:
           cat changed_files.txt
           python3 dev/ci/compute-changes.py changed_files.txt >> "$GITHUB_OUTPUT"
 
+      - name: Select dependency images for this checkout
+        id: image
+        if: steps.compute.outputs.linux_native == 'true'
+        env:
+          PILOT: ${{ inputs.pilot-image }}
+        run: |
+          set -eu
+          if [ -z "$PILOT" ]; then PILOT=$(python3 dev/ci/pilot/lookup.py); fi
+          echo "images=$PILOT" >> "$GITHUB_OUTPUT"
+
+  syntax:
+    name: Lint Scala (syntactic)
+    needs: changes
+    if: needs.changes.outputs.build_linux_full == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Restore standalone Scalafix
+        id: bundle
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/scalafix
+          key: scalafix-linux-x64-jdk21-cs2.1.27-${{ hashFiles('dev/ci/pilot/scalafix.sh') }}
+      - name: Setup coursier
+        if: steps.bundle.outputs.cache-hit != 'true'
+        uses: coursier/setup-action@v3
+        with:
+          version: '2.1.27'
+          apps: ''
+          mirrors: |
+            https://repo1.maven.org/maven2=https://maven-central.storage-download.googleapis.com/maven2
+      - name: Fetch scalafix
+        if: steps.bundle.outputs.cache-hit != 'true'
+        run: bash dev/ci/pilot/scalafix.sh fetch "$RUNNER_TEMP/scalafix"
+      - name: Check Scala with only loopback available
+        run: |
+          sudo unshare --net -- bash -c 'ip link set lo up; exec sudo -u "$1" env JAVA_HOME="$2" bash dev/ci/pilot/scalafix.sh check "$3"' \
+            _ "$USER" "$JAVA_HOME_21_X64" "$RUNNER_TEMP/scalafix"
+
+  linux_native:
+    name: Build Linux native libraries
+    needs: changes
+    if: needs.changes.outputs.linux_native == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container:
+      image: ${{ fromJSON(needs.changes.outputs.images).native || 'amd64/rust' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-builder
+        with:
+          rust-version: stable
+          jdk-version: 17
+      - name: Restore main's incremental build
+        id: cargo
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ runner.os }}-cargo-ci-${{ hashFiles('native/**/Cargo.lock', 'native/**/Cargo.toml') }}
+      - name: Fetch locked dependencies on an image miss
+        if: env.COMET_PILOT != '1'
+        working-directory: native
+        run: cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Compile this checkout offline
+        working-directory: native
+        env:
+          RUSTFLAGS: '-Ctarget-cpu=x86-64-v3 -Clink-arg=-fuse-ld=bfd'
+        run: |
+          cargo build --frozen --profile ci
+          test -s target/ci/libcomet.so
+          test -s target/ci/libcomet_test_udfs.so
+      - name: Upload the run's native pair
+        uses: ./.github/actions/upload-artifact-retry
+        with:
+          name: native-lib-linux
+          path: |
+            native/target/ci/libcomet.so
+            native/target/ci/libcomet_test_udfs.so
+          retention-days: 3
+      - name: Save the incremental build on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            native/target
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+
   # ---------------------------------------------------------------------------
   # Heavy jobs: each is a thin caller of an existing reusable workflow, gated
   # on the one `changes` output that covers it.
@@ -411,7 +519,7 @@ jobs:
 
   pr_build_linux:
     name: PR Build (Linux)
-    needs: changes
+    needs: [changes, linux_native]
     # Three POLICY outputs feed one call, the same shape as spark_4_1 below.
     # `build_linux` decides whether the workflow runs at all; `build_linux_full`
     # whether it runs the lints and the test matrix as well as the jobs that
@@ -440,6 +548,7 @@ jobs:
     if: needs.changes.outputs.build_linux == 'true' || needs.changes.outputs.build_linux_all_profiles == 'true'
     uses: ./.github/workflows/pr_build_linux.yml
     with:
+      images: ${{ needs.changes.outputs.images }}
       cache-refresh-only: ${{ needs.changes.outputs.build_linux_full != 'true' && needs.changes.outputs.build_linux_all_profiles != 'true' }}
       profiles: >-
         ${{ needs.changes.outputs.build_linux_all_profiles != 'true' && 'pr'
@@ -502,11 +611,12 @@ jobs:
 
   spark_3_5:
     name: Spark SQL Tests (Spark 3.5)
-    needs: changes
+    needs: [changes, linux_native]
     # Nightly by default; PRs need the `run-spark-3.5-tests` label.
     if: needs.changes.outputs.spark_3_5 == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).legacy || '' }}
       spark-short: '3.5'
       spark-full: '3.5.9'
       java: 17
@@ -550,19 +660,20 @@ jobs:
 
   spark_4_0:
     name: Spark SQL Tests (Spark 4.0)
-    needs: changes
+    needs: [changes, linux_native]
     # Nightly by default; PRs need the `run-spark-4.0-tests` label. Spark 4.1
     # is the one Spark SQL suite the queue runs, being the default profile.
     if: needs.changes.outputs.spark_4_0 == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).checks || '' }}
       spark-short: '4.0'
       spark-full: '4.0.4'
       java: 17
 
   spark_4_1:
     name: Spark SQL Tests (Spark 4.1)
-    needs: changes
+    needs: [changes, linux_native]
     # Two POLICY outputs feed one call, so the queue gets every module from a
     # single 40-minute build instead of two. `spark_4_1` covers catalyst and
     # the sql_core shards and is in the PR tier; `spark_4_1_hive` adds the
@@ -571,6 +682,7 @@ jobs:
     if: needs.changes.outputs.spark_4_1 == 'true' || needs.changes.outputs.spark_4_1_hive == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).spark || fromJSON(needs.changes.outputs.images).jvm || '' }}
       spark-short: '4.1'
       spark-full: '4.1.3'
       java: 17
@@ -581,7 +693,7 @@ jobs:
 
   spark_4_2:
     name: Spark SQL Tests (Spark 4.2)
-    needs: changes
+    needs: [changes, linux_native]
     # Nightly by default; PRs need the `run-spark-4.2-tests` label. Spark 4.2
     # support is still experimental, so it sits in the nightly tier rather
     # than the queue: a regression there blocks no merge, but it is caught
@@ -589,17 +701,19 @@ jobs:
     if: needs.changes.outputs.spark_4_2 == 'true'
     uses: ./.github/workflows/spark_sql_test_reusable.yml
     with:
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).checks || '' }}
       spark-short: '4.2'
       spark-full: '4.2.0'
       java: 17
 
   iceberg_1_9:
     name: Iceberg Spark SQL Tests (Iceberg 1.9)
-    needs: changes
+    needs: [changes, linux_native]
     # Nightly by default; PRs need the `run-iceberg-tests` label.
     if: needs.changes.outputs.iceberg_1_9 == 'true'
     uses: ./.github/workflows/iceberg_spark_test_reusable.yml
     with:
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).legacy || '' }}
       iceberg-short: '1.9'
       iceberg-full: '1.9.1'
       spark-short: '3.5'
@@ -608,11 +722,12 @@ jobs:
 
   iceberg_1_10:
     name: Iceberg Spark SQL Tests (Iceberg 1.10)
-    needs: changes
+    needs: [changes, linux_native]
     # Nightly by default; PRs need the `run-iceberg-tests` label.
     if: needs.changes.outputs.iceberg_1_10 == 'true'
     uses: ./.github/workflows/iceberg_spark_test_reusable.yml
     with:
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).legacy || '' }}
       iceberg-short: '1.10'
       iceberg-full: '1.10.0'
       spark-short: '3.5'
@@ -621,7 +736,7 @@ jobs:
 
   iceberg_1_11:
     name: Iceberg Spark SQL Tests (Iceberg 1.11)
-    needs: changes
+    needs: [changes, linux_native]
     # Runs on every PR whose paths match, and in the queue. Iceberg 1.11 is our
     # only Spark 4.1 Iceberg coverage, which is why it is the one Iceberg
     # version the PR and queue tiers run while 1.9/1.10 run nightly (or
@@ -629,6 +744,7 @@ jobs:
     if: needs.changes.outputs.iceberg_1_11 == 'true'
     uses: ./.github/workflows/iceberg_spark_test_reusable.yml
     with:
+      pilot-image: ${{ fromJSON(needs.changes.outputs.images).iceberg || fromJSON(needs.changes.outputs.images).jvm || '' }}
       iceberg-short: '1.11'
       iceberg-full: '1.11.0'
       spark-short: '4.1'
@@ -680,6 +796,8 @@ jobs:
     needs:
       - preflight
       - changes
+      - linux_native
+      - syntax
       - pr_build_linux
       - pr_build_macos
       - pr_benchmark_check

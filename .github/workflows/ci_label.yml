@@ -55,4 +55,5 @@ jobs:
       actions: read
       contents: write
       issues: write
+      packages: read
     uses: ./.github/workflows/ci.yml
